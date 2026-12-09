@@ -1,0 +1,12 @@
+[package]
+name = "pomo"
+version = "1.0.0"
+edition = "2021"
+description = "Temporizador Pomodoro para o terminal, com notificação do sistema"
+license = "MIT"
+repository = "https://github.com/AdamGabriel1/pomo"
+rust-version = "1.87"
+keywords = ["pomodoro", "timer", "productivity", "cli"]
+categories = ["command-line-utilities"]
+
+[dependencies]

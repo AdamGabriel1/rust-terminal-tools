@@ -1,0 +1,12 @@
+[package]
+name = "gitx"
+version = "1.0.0"
+edition = "2021"
+description = "Atalhos de Git no terminal: status, log, branches e sync"
+license = "MIT"
+repository = "https://github.com/AdamGabriel1/gitx"
+rust-version = "1.75"
+keywords = ["git", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]

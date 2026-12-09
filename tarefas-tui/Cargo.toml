@@ -1,0 +1,13 @@
+[package]
+name = "tarefas-tui"
+version = "1.0.0"
+edition = "2021"
+description = "Gerenciador de tarefas no terminal, com interface de teclado (ratatui)"
+license = "MIT"
+repository = "https://github.com/AdamGabriel1/tarefas-tui"
+rust-version = "1.85"
+keywords = ["tui", "todo", "ratatui"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+ratatui = "0.30"

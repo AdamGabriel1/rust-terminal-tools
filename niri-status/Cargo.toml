@@ -1,0 +1,13 @@
+[package]
+name = "niri-status"
+version = "1.0.0"
+edition = "2021"
+description = "Linha de status para o niri: workspace, janela em foco e bateria, para barras ou terminal"
+license = "MIT"
+repository = "https://github.com/AdamGabriel1/niri-status"
+rust-version = "1.75"
+keywords = ["niri", "status", "waybar"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+serde_json = "1"

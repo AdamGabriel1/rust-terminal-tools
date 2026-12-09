@@ -1,0 +1,12 @@
+[package]
+name = "snip"
+version = "1.0.0"
+edition = "2021"
+description = "Gerenciador de snippets de comandos de terminal, com busca e confirmação antes de executar"
+license = "MIT"
+repository = "https://github.com/AdamGabriel1/snip"
+rust-version = "1.75"
+keywords = ["snippets", "shell", "cli"]
+categories = ["command-line-utilities"]
+
+[dependencies]

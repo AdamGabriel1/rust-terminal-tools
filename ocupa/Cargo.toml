@@ -1,0 +1,12 @@
+[package]
+name = "ocupa"
+version = "1.0.0"
+edition = "2021"
+description = "Mostra as pastas que mais ocupam espaço no disco, em texto"
+license = "MIT"
+repository = "https://github.com/AdamGabriel1/ocupa"
+rust-version = "1.75"
+keywords = ["disk", "du", "cli", "usage"]
+categories = ["command-line-utilities", "filesystem"]
+
+[dependencies]
