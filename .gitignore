@@ -1,0 +1,11 @@
+/target
+*.db
+*.db-*
+.env
+.env.*
+!.env.example
+*.zip
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "note": "agua.md",
+  "ambiguous": false,
+  "backlinks": [
+    {
+      "source": "inicio.md",
+      "title": "Início",
+      "line": 3,
+      "column": 5,
+      "section": null,
+      "alias": "a rede de água",
+      "context": "Ver [[agua|a rede de água]] e [[projetos/plano#Metas]]. #índice"
+    },
+    {
+      "source": "projetos/plano.md",
+      "title": "Plano \"2027\"",
+      "line": 4,
+      "column": 12,
+      "section": null,
+      "alias": null,
+      "context": "Depende de [[Agua]] e de [[agua]]."
+    },
+    {
+      "source": "projetos/plano.md",
+      "title": "Plano \"2027\"",
+      "line": 4,
+      "column": 26,
+      "section": null,
+      "alias": null,
+      "context": "Depende de [[Agua]] e de [[agua]]."
+    }
+  ]
+}

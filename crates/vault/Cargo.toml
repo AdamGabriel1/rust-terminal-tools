@@ -1,0 +1,12 @@
+[package]
+name = "vault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mdgraph.workspace = true
+textbuf.workspace = true
+
+[lints]
+workspace = true
