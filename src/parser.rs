@@ -11,6 +11,10 @@ pub type List = Vec<AndOr>;
 pub struct AndOr {
     pub first: Pipeline,
     pub rest: Vec<(Connector, Pipeline)>,
+    /// Terminado por `&`.
+    pub background: bool,
+    /// Texto original, mostrado por `jobs`.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -22,6 +26,7 @@ pub enum Connector {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pipeline {
     pub commands: Vec<Command>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,38 +49,47 @@ pub struct Redirect {
 }
 
 pub fn parse(src: &str) -> Result<List, ParseError> {
-    let mut p = Parser { toks: tokenize(src)?, i: 0, len: src.len() };
+    let mut p = Parser { src, toks: tokenize(src)?, i: 0 };
     let mut list = List::new();
     loop {
         p.skip_newlines();
         if p.peek().is_none() {
             return Ok(list);
         }
-        list.push(p.and_or()?);
-        if !p.eat(&Tok::Semi) && !matches!(p.peek(), None | Some(Tok::Newline)) {
+        let mut item = p.and_or()?;
+        item.background = p.eat(&Tok::Amp);
+        let ended = item.background || p.eat(&Tok::Semi);
+        list.push(item);
+        if !ended && !matches!(p.peek(), None | Some(Tok::Newline)) {
             return p.unexpected();
         }
     }
 }
 
-struct Parser {
+struct Parser<'a> {
+    src: &'a str,
     toks: Vec<Token>,
     i: usize,
-    len: usize,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.i).map(|t| &t.tok)
     }
 
     fn pos(&self) -> usize {
-        self.toks.get(self.i).map_or(self.len, |t| t.start)
+        self.toks.get(self.i).map_or(self.src.len(), |t| t.start)
+    }
+
+    /// Texto de `start` até o último token consumido, em uma linha.
+    fn text_since(&self, start: usize) -> String {
+        let end = self.i.checked_sub(1).map_or(start, |i| self.toks[i].end);
+        self.src[start..end.max(start)].split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     fn unexpected<T>(&self) -> Result<T, ParseError> {
         match self.peek() {
-            None => incomplete(self.len, "fim inesperado da entrada"),
+            None => incomplete(self.src.len(), "fim inesperado da entrada"),
             Some(t) => error(self.pos(), format!("{} inesperado", describe(t))),
         }
     }
@@ -91,6 +105,7 @@ impl Parser {
     }
 
     fn and_or(&mut self) -> Result<AndOr, ParseError> {
+        let start = self.pos();
         let first = self.pipeline()?;
         let mut rest = Vec::new();
         loop {
@@ -99,7 +114,7 @@ impl Parser {
             } else if self.eat(&Tok::OrIf) {
                 Connector::Or
             } else {
-                return Ok(AndOr { first, rest });
+                return Ok(AndOr { first, rest, background: false, text: self.text_since(start) });
             };
             self.skip_newlines();
             rest.push((op, self.pipeline()?));
@@ -107,12 +122,13 @@ impl Parser {
     }
 
     fn pipeline(&mut self) -> Result<Pipeline, ParseError> {
+        let start = self.pos();
         let mut commands = vec![self.command()?];
         while self.eat(&Tok::Pipe) {
             self.skip_newlines(); // `a |` pode continuar na linha seguinte
             commands.push(self.command()?);
         }
-        Ok(Pipeline { commands })
+        Ok(Pipeline { commands, text: self.text_since(start) })
     }
 
     fn command(&mut self) -> Result<Command, ParseError> {
@@ -218,6 +234,14 @@ mod tests {
         for s in ["; a", "a ; ; b", "&& a", "a && ; b", "a || && b"] {
             assert!(!parse(s).unwrap_err().incomplete, "{s}");
         }
+    }
+
+    #[test]
+    fn segundo_plano_e_texto() {
+        let l = parse("a  | b & c && d &\ne").unwrap();
+        let got: Vec<_> = l.iter().map(|a| (a.background, a.text.as_str())).collect();
+        assert_eq!(got, [(true, "a | b"), (true, "c && d"), (false, "e")]);
+        assert!(!parse("& a").unwrap_err().incomplete && parse("a & ; b").is_err());
     }
 
     #[test]

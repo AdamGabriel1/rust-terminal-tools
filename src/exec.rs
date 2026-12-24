@@ -1,16 +1,17 @@
+//! Executa a AST: processos, pipes, redirecionamentos e builtins.
+
 use std::ffi::CString;
+use std::io::Write;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use nix::errno::Errno;
 use nix::fcntl::OFlag;
-use nix::sys::signal::Signal;
-use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{AccessFlags, Pid, access, execve, pipe2};
+use nix::unistd::{AccessFlags, access, execve, pipe2, setpgid};
 
 use crate::builtins::Builtin;
-use crate::lexer::Word;
+use crate::jobs::State;
+use crate::lexer::{RedirOp, Word};
 use crate::parser::{AndOr, Command, Connector, List, Pipeline, Redirect, Simple, as_assignment, plain};
 use crate::redirect::Saved;
 use crate::shell::{Flow, Shell, Unwind, Var};
@@ -25,6 +26,14 @@ impl Shell {
     }
 
     fn run_and_or(&mut self, a: &AndOr) -> Flow {
+        self.reap();
+        if self.interactive && sys::take_interrupt() {
+            return Err(Unwind::Interrupt);
+        }
+        if a.background {
+            self.status = self.run_background(a);
+            return Ok(self.status);
+        }
         self.status = self.run_pipeline(&a.first)?;
         for (op, pipeline) in &a.rest {
             if (*op == Connector::And) == (self.status == 0) {
@@ -34,76 +43,119 @@ impl Shell {
         Ok(self.status)
     }
 
-    fn run_pipeline(&mut self, p: &Pipeline) -> Flow {
-        if let [cmd] = p.commands.as_slice() {
-            return self.run_command(cmd, false);
+    fn run_background(&mut self, a: &AndOr) -> i32 {
+        let cmds = &a.first.commands;
+        let started = if a.rest.is_empty() {
+            self.start_job(&a.text, cmds.len(), true, |sh, i| sh.run_command(&cmds[i], "", true))
+        } else {
+            // `a && b &`: um subprocesso executa a lista inteira.
+            let list = AndOr { background: false, ..a.clone() };
+            self.start_job(&a.text, 1, true, |sh, _| sh.run_and_or(&list))
+        };
+        let Some(id) = started else { return 1 };
+        self.last_bg = self.jobs.get(id).and_then(|j| Some(j.procs.last()?.0));
+        if let Some(pid) = self.last_bg.filter(|_| self.interactive) {
+            let _ = writeln!(std::io::stderr(), "[{id}] {pid}");
         }
-        let mut pids = Vec::new();
+        0
+    }
+
+    fn run_pipeline(&mut self, p: &Pipeline) -> Flow {
+        match p.commands.as_slice() {
+            [cmd] => self.run_command(cmd, &p.text, false),
+            cmds => self.run_job(&p.text, cmds.len(), |sh, i| sh.run_command(&cmds[i], "", true)),
+        }
+    }
+
+    /// Cria um job em primeiro plano e espera por ele.
+    fn run_job(&mut self, text: &str, n: usize, body: impl Fn(&mut Shell, usize) -> Flow) -> Flow {
+        match self.start_job(text, n, false, body) {
+            Some(id) => self.wait_foreground(id),
+            None => Ok(1),
+        }
+    }
+
+    /// Cria `n` processos ligados por pipes; o i-ésimo executa `body(i)`.
+    fn start_job(
+        &mut self,
+        text: &str,
+        n: usize,
+        background: bool,
+        body: impl Fn(&mut Shell, usize) -> Flow,
+    ) -> Option<usize> {
+        let id = self.jobs.add(text);
+        let mut leader = None;
         let mut input: Option<OwnedFd> = None;
-        let mut failed = false;
-        for (i, cmd) in p.commands.iter().enumerate() {
-            let (next_input, output) = if i + 1 == p.commands.len() {
-                (None, None)
-            } else {
-                match pipe2(OFlag::O_CLOEXEC) {
-                    Ok((r, w)) => (Some(r), Some(w)),
-                    Err(e) => {
-                        err!("pipe: {}", e.desc());
-                        failed = true;
-                        break;
+        for i in 0..n {
+            let pipe = if i + 1 == n { Ok(None) } else { pipe2(OFlag::O_CLOEXEC).map(Some) };
+            let child = pipe.and_then(|p| {
+                let (next_input, output) = p.unzip();
+                let pid = sys::fork_child(|| {
+                    self.enter_child(leader, background);
+                    self.child_main(input.as_ref(), output.as_ref(), background && i == 0, |sh| body(sh, i))
+                })?;
+                Ok((pid, next_input))
+            });
+            let (pid, next_input) = match child {
+                Ok(c) => c,
+                Err(e) => {
+                    err!("não foi possível criar o processo: {}", e.desc());
+                    drop(input);
+                    // Os que já existem veem os pipes fechados e terminam; é preciso recolhê-los.
+                    if leader.is_some() {
+                        let _ = self.wait_foreground(id);
+                    } else {
+                        self.jobs.list.retain(|j| j.id != id);
                     }
+                    return None;
                 }
             };
-            match self.spawn(input.as_ref(), output.as_ref(), |sh| sh.run_command(cmd, true)) {
-                Some(pid) => pids.push(pid),
-                None => {
-                    failed = true;
-                    break;
-                }
+            if self.job_control {
+                let _ = setpgid(pid, leader.unwrap_or(pid));
+            }
+            leader.get_or_insert(pid);
+            if let Some(job) = self.jobs.get(id) {
+                job.procs.push((pid, State::Running));
             }
             // O pai fecha aqui a entrada antiga e a ponta de escrita (drop). Se ficasse com
             // a de escrita aberta, o leitor nunca veria fim de arquivo.
             input = next_input;
         }
-        drop(input);
-        let last = pids.iter().fold(0, |_, &pid| wait_for(pid));
-        Ok(if failed { 1 } else { last })
+        Some(id)
     }
 
-    /// Cria um processo que executa `body`, com stdin/stdout ligados aos pipes indicados.
-    fn spawn(
+    /// Corpo de um processo filho, depois de acertados grupo e sinais.
+    fn child_main(
         &mut self,
         input: Option<&OwnedFd>,
         output: Option<&OwnedFd>,
+        detached: bool,
         body: impl FnOnce(&mut Shell) -> Flow,
-    ) -> Option<Pid> {
-        let child = sys::fork_child(|| {
-            // O runtime do Rust ignora SIGPIPE, e SIG_IGN sobreviveria ao execve.
-            sys::default_signals(&[Signal::SIGPIPE]);
-            for (fd, target) in [(input, 0), (output, 1)] {
-                if let Some(Err(e)) = fd.map(|f| sys::dup_onto(f.as_raw_fd(), target)) {
-                    err!("pipe: {}", e.desc());
-                    return 1;
-                }
+    ) -> i32 {
+        // POSIX: sem controle de jobs, um comando assíncrono não disputa a entrada do shell.
+        if detached && self.tty.is_none() {
+            let _ = redirect::apply(0, RedirOp::Read, "/dev/null");
+        }
+        for (fd, target) in [(input, 0), (output, 1)] {
+            if let Some(Err(e)) = fd.map(|f| sys::dup_onto(f.as_raw_fd(), target)) {
+                return report(format!("pipe: {}", e.desc()));
             }
-            match body(self) {
-                Ok(code) | Err(Unwind::Exit(code)) => code,
-            }
-        });
-        child.map_err(|e| err!("fork: {}", e.desc())).ok()
+        }
+        match body(self) {
+            Ok(code) | Err(Unwind::Exit(code)) => code,
+            Err(Unwind::Interrupt) => 130,
+        }
     }
 
     /// `in_child`: já estamos num processo só deste comando, que pode ser substituído.
-    fn run_command(&mut self, cmd: &Command, in_child: bool) -> Flow {
+    fn run_command(&mut self, cmd: &Command, text: &str, in_child: bool) -> Flow {
         let Command::Simple(simple) = cmd;
         let args = self.expand_args(&simple.words);
         if let Some(name) = args.first() {
             return match builtins::find(name) {
                 Some(f) => self.run_builtin(f, &args[1..], simple),
                 None if in_child => Ok(self.run_external(&args, simple)),
-                None => Ok(self
-                    .spawn(None, None, |sh| Ok(sh.run_external(&args, simple)))
-                    .map_or(1, wait_for)),
+                None => self.run_job(text, 1, |sh, _| Ok(sh.run_external(&args, simple))),
             };
         }
         // Só atribuições e redirecionamentos: `X=1`, `> arq`.
@@ -177,20 +229,6 @@ impl Shell {
 fn report(e: String) -> i32 {
     err!("{e}");
     1
-}
-
-fn wait_for(pid: Pid) -> i32 {
-    loop {
-        match waitpid(pid, None) {
-            Ok(WaitStatus::Exited(_, code)) => return code,
-            Ok(WaitStatus::Signaled(_, sig, _)) => return 128 + sig as i32,
-            Ok(_) | Err(Errno::EINTR) => {}
-            Err(e) => {
-                err!("waitpid: {}", e.desc());
-                return 1;
-            }
-        }
-    }
 }
 
 /// Substitui o processo atual. Só retorna (com o código de erro POSIX) se falhar.

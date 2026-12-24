@@ -2,10 +2,13 @@
 #![allow(unsafe_code)]
 
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
-use nix::sys::signal::{self, SigHandler, Signal};
+use nix::libc::c_int;
+use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet, Signal};
+use nix::sys::wait::WaitPidFlag;
 use nix::unistd::{self, ForkResult, Pid};
 
 /// Cria um filho que executa `body` e termina com o código devolvido por ela.
@@ -25,13 +28,83 @@ pub fn fork_child(body: impl FnOnce() -> i32) -> nix::Result<Pid> {
     }
 }
 
-/// Volta sinais à ação padrão.
-pub fn default_signals(signals: &[Signal]) {
+/// Troca a ação de sinais por SIG_DFL ou SIG_IGN.
+pub fn set_signals(signals: &[Signal], action: SigHandler) {
+    debug_assert!(matches!(action, SigHandler::SigDfl | SigHandler::SigIgn));
     for &s in signals {
-        // SAFETY: SIG_DFL não instala código nosso, logo não há handler que possa
-        // violar as regras de async-signal-safety.
-        let _ = unsafe { signal::signal(s, SigHandler::SigDfl) };
+        // SAFETY: SIG_DFL e SIG_IGN não executam código nosso, logo não há handler que
+        // possa violar as regras de async-signal-safety.
+        let _ = unsafe { signal::signal(s, action) };
     }
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigint(_: c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// Ctrl+C no shell interativo só levanta uma bandeira, consultada entre comandos.
+pub fn catch_sigint() {
+    let action = SigAction::new(SigHandler::Handler(on_sigint), SaFlags::empty(), SigSet::empty());
+    // SAFETY: o handler só grava num atômico, o que é async-signal-safe.
+    let _ = unsafe { signal::sigaction(Signal::SIGINT, &action) };
+}
+
+/// Lê e abaixa a bandeira de Ctrl+C.
+pub fn take_interrupt() -> bool {
+    INTERRUPTED.swap(false, Ordering::Relaxed)
+}
+
+/// Espera qualquer filho mudar de estado. `None`: com WNOHANG, nenhum mudou.
+/// O status vem bruto porque o `waitpid` do nix devolve erro para sinais de tempo real,
+/// e o filho já teria sido recolhido.
+pub fn wait_child(flags: WaitPidFlag) -> nix::Result<Option<(Pid, c_int)>> {
+    let mut status = 0;
+    // SAFETY: `status` é um inteiro válido durante toda a chamada.
+    let pid = Errno::result(unsafe { nix::libc::waitpid(-1, &mut status, flags.bits()) })?;
+    Ok((pid > 0).then(|| (Pid::from_raw(pid), status)))
+}
+
+/// Mudanças de estado recolhidas pelo handler enquanto o prompt está parado.
+const SLOTS: usize = 256;
+static REAPED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn on_sigchld(_: c_int) {
+    let errno = Errno::last_raw();
+    let flags = WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED;
+    loop {
+        let n = COUNT.load(Ordering::Relaxed);
+        // Lista cheia: o resto fica para o próximo `reap` do laço principal.
+        if n == SLOTS {
+            break;
+        }
+        let Ok(Some((pid, status))) = wait_child(flags) else { break };
+        REAPED[n].store((pid.as_raw() as u64) << 32 | status as u32 as u64, Ordering::Relaxed);
+        COUNT.store(n + 1, Ordering::Relaxed);
+    }
+    Errno::set_raw(errno);
+}
+
+/// Roda `body` (a leitura do prompt) recolhendo filhos na hora em que terminam, para que
+/// não fiquem zumbis enquanto o usuário não digita. Devolve também o que foi recolhido.
+pub fn reaping<T>(body: impl FnOnce() -> T) -> (T, Vec<(Pid, c_int)>) {
+    COUNT.store(0, Ordering::Relaxed);
+    let action = SigAction::new(SigHandler::Handler(on_sigchld), SaFlags::SA_RESTART, SigSet::empty());
+    // SAFETY: o handler só usa waitpid e atômicos (async-signal-safe) e preserva errno.
+    let _ = unsafe { signal::sigaction(Signal::SIGCHLD, &action) };
+    // Um filho pode ter terminado antes da instalação; este sinal força uma primeira passada.
+    let _ = signal::raise(Signal::SIGCHLD);
+    let result = body();
+    set_signals(&[Signal::SIGCHLD], SigHandler::SigDfl);
+    // Daqui em diante o handler não roda mais, então a leitura não tem concorrência.
+    let reaped = REAPED[..COUNT.load(Ordering::Relaxed)]
+        .iter()
+        .map(|e| e.load(Ordering::Relaxed))
+        .map(|e| (Pid::from_raw((e >> 32) as i32), e as u32 as c_int))
+        .collect();
+    (result, reaped)
 }
 
 /// Faz `target` apontar para o mesmo arquivo que `fd` e sobreviver ao execve.

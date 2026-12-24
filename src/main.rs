@@ -3,13 +3,19 @@
 mod builtins;
 mod exec;
 mod expand;
+mod input;
+mod jobs;
 mod lexer;
 mod parser;
 mod redirect;
 mod shell;
 mod sys;
 
-use std::io::{BufRead, Write};
+use std::io::{IsTerminal, Write};
+
+use nix::sys::signal::{SigHandler, Signal};
+
+use shell::Shell;
 
 /// `eprintln!` entra em pânico se stderr estiver quebrado; um shell não pode cair por isso.
 #[macro_export]
@@ -21,35 +27,20 @@ macro_rules! err {
 }
 
 fn main() {
-    let mut stdin = std::io::stdin().lock();
-    let mut sh = shell::Shell::new();
-    let mut buf = String::new();
-    loop {
-        let _ = write!(std::io::stderr(), "{}", if buf.is_empty() { "rsh$ " } else { "> " });
-        let n = match stdin.read_line(&mut buf) {
-            Ok(n) => n,
-            Err(e) => {
-                err!("leitura: {e}");
-                buf.clear();
-                continue;
-            }
-        };
-        match parser::parse(&buf) {
-            Err(e) if e.incomplete && n > 0 => continue,
-            Err(e) => {
-                err!("{}", e.render(&buf, 1));
-                sh.status = 2;
-            }
-            Ok(list) => {
-                if let Err(shell::Unwind::Exit(code)) = sh.run_list(&list) {
-                    std::process::exit(code);
-                }
-            }
-        }
-        buf.clear();
-        if n == 0 {
-            break;
-        }
+    // Se SIGCHLD vier ignorado do processo pai, o kernel descarta o status dos nossos filhos.
+    sys::set_signals(&[Signal::SIGCHLD], SigHandler::SigDfl);
+    let mut sh = Shell::new();
+    sh.interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    if sh.interactive {
+        sh.enable_job_control();
     }
-    std::process::exit(sh.status);
+    let code = input::run(&mut sh, false, |sh, continuing| {
+        if sh.interactive {
+            let _ = write!(std::io::stderr(), "{}", if continuing { "> " } else { "rsh$ " });
+            sh.while_reaping(input::stdin_line)
+        } else {
+            input::stdin_line()
+        }
+    });
+    std::process::exit(code);
 }

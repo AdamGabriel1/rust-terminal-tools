@@ -4,13 +4,21 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::err;
+use crate::{err, jobs};
 use crate::shell::{Flow, Shell, Unwind, Var, is_name};
 
 pub type Builtin = fn(&mut Shell, &[String]) -> Flow;
 
-pub const BUILTINS: &[(&str, Builtin)] =
-    &[("cd", cd), ("exit", exit), ("export", export), ("pwd", pwd), ("unset", unset)];
+pub const BUILTINS: &[(&str, Builtin)] = &[
+    ("bg", jobs::bg),
+    ("cd", cd),
+    ("exit", exit),
+    ("export", export),
+    ("fg", jobs::fg),
+    ("jobs", jobs::jobs),
+    ("pwd", pwd),
+    ("unset", unset),
+];
 
 pub fn find(name: &str) -> Option<Builtin> {
     BUILTINS.iter().find(|(n, _)| *n == name).map(|&(_, f)| f)
@@ -78,7 +86,20 @@ fn pwd(sh: &mut Shell, _: &[String]) -> Flow {
     Ok(print("pwd", &line))
 }
 
+/// Primeira tentativa de sair com jobs parados só avisa; a segunda sai.
+pub fn may_exit(sh: &mut Shell) -> bool {
+    if sh.interactive && sh.has_stopped_jobs() && !sh.exit_warned {
+        err!("há jobs parados (repita para sair mesmo assim)");
+        sh.exit_warned = true;
+        return false;
+    }
+    true
+}
+
 fn exit(sh: &mut Shell, args: &[String]) -> Flow {
+    if !may_exit(sh) {
+        return Ok(1);
+    }
     match args {
         [] => Err(Unwind::Exit(sh.status)),
         [n] => match n.parse::<i32>() {

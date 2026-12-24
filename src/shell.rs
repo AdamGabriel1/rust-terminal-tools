@@ -1,11 +1,15 @@
-//! Estado do shell: variáveis, diretório atual e status.
+//! Estado do shell: variáveis, diretório atual, status e jobs.
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
+use nix::sys::termios::Termios;
 use nix::unistd::Pid;
+
+use crate::jobs::Jobs;
 
 pub struct Var {
     /// `None`: marcada com `export NOME`, mas ainda sem valor.
@@ -17,6 +21,8 @@ pub struct Var {
 #[derive(Debug, PartialEq)]
 pub enum Unwind {
     Exit(i32),
+    /// Ctrl+C no modo interativo: volta ao prompt.
+    Interrupt,
 }
 
 pub type Flow = Result<i32, Unwind>;
@@ -33,6 +39,15 @@ pub struct Shell {
     /// `$$` e `$!`
     pub pid: Pid,
     pub last_bg: Option<Pid>,
+    pub jobs: Jobs,
+    /// Há um usuário no terminal: mostra avisos e trata Ctrl+C.
+    pub interactive: bool,
+    /// Cada job ganha um grupo de processos e a posse do terminal.
+    pub job_control: bool,
+    pub tty: Option<OwnedFd>,
+    pub termios: Option<Termios>,
+    /// Já avisou, no comando anterior, que há jobs parados.
+    pub exit_warned: bool,
 }
 
 impl Shell {
@@ -53,7 +68,21 @@ impl Shell {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute() && p.canonicalize().is_ok_and(|c| c == real))
             .unwrap_or(real);
-        let mut sh = Shell { vars, raw_env, cwd, status: 0, params: vec!["rsh".into()], pid: Pid::this(), last_bg: None };
+        let mut sh = Shell {
+            vars,
+            raw_env,
+            cwd,
+            status: 0,
+            params: vec!["rsh".into()],
+            pid: Pid::this(),
+            last_bg: None,
+            jobs: Jobs::default(),
+            interactive: false,
+            job_control: false,
+            tty: None,
+            termios: None,
+            exit_warned: false,
+        };
         sh.set("PWD", sh.cwd.to_string_lossy().into_owned());
         sh.vars.entry("PWD".into()).and_modify(|v| v.exported = true);
         sh
