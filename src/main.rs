@@ -2,6 +2,7 @@ mod config;
 mod home;
 mod init;
 mod mise;
+mod python;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
