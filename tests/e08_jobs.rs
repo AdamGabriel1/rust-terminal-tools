@@ -39,7 +39,7 @@ fn ctrl_c_mata_o_comando_e_nao_o_shell() {
     // No prompt, só descarta a linha.
     p.send("echo lixo\x03");
     p.wait(pty::PROMPT);
-    assert!(p.run("echo ok").contains("\nok"));
+    assert!(p.run("echo ok").contains("ok"));
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn terminal_volta_ao_shell_e_leitura_em_fundo_para_o_job() {
     p.wait("eco\r\neco");
     p.send("\x04");
     p.wait(pty::PROMPT);
-    assert!(p.run("echo $?").contains("\n0"));
+    assert!(p.run("echo st=$?").contains("st=0"));
 }
 
 #[test]

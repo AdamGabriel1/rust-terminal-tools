@@ -7,4 +7,4 @@ description = "Shell para Linux escrito como projeto de estudo"
 [dependencies]
 # Mesma versão usada pelo rustyline, para não compilar o nix duas vezes.
 nix = { version = "0.31", default-features = false, features = ["fs", "process", "signal", "term", "user"] }
-rustyline = "19"
+rustyline = { version = "19", features = ["derive"] }

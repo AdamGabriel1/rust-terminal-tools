@@ -13,7 +13,10 @@ pub struct Pty {
     pub seen: String,
 }
 
-pub const PROMPT: &str = "rsh$ ";
+/// O rustyline liga o "bracketed paste" uma vez por prompt e desliga quando a linha é aceita.
+/// São marcas mais confiáveis que o texto do prompt, que pode ser redesenhado.
+pub const PROMPT: &str = "\x1b[?2004h";
+const ACCEPTED: &str = "\x1b[?2004l";
 
 impl Pty {
     pub fn start(home: &std::path::Path) -> Pty {
@@ -73,6 +76,7 @@ impl Pty {
     /// Digita uma linha e devolve a saída até o próximo prompt.
     pub fn run(&mut self, line: &str) -> String {
         self.send(&format!("{line}\r"));
+        self.wait(ACCEPTED);
         self.wait(PROMPT)
     }
 }

@@ -90,7 +90,6 @@ pub fn stdin_line() -> Input {
                     break;
                 }
             }
-            Err(Errno::EINTR) if sys::take_interrupt() => return Input::Interrupted,
             Err(Errno::EINTR) => {}
             Err(e) => {
                 err!("leitura: {}", e.desc());

@@ -8,10 +8,11 @@ mod jobs;
 mod lexer;
 mod parser;
 mod redirect;
+mod repl;
 mod shell;
 mod sys;
 
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 
 use nix::sys::signal::{SigHandler, Signal};
 
@@ -30,17 +31,14 @@ fn main() {
     // Se SIGCHLD vier ignorado do processo pai, o kernel descarta o status dos nossos filhos.
     sys::set_signals(&[Signal::SIGCHLD], SigHandler::SigDfl);
     let mut sh = Shell::new();
-    sh.interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    if sh.interactive {
+    sh.interactive = std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal();
+    let code = if sh.interactive {
         sh.enable_job_control();
-    }
-    let code = input::run(&mut sh, false, |sh, continuing| {
-        if sh.interactive {
-            let _ = write!(std::io::stderr(), "{}", if continuing { "> " } else { "rsh$ " });
-            sh.while_reaping(input::stdin_line)
-        } else {
-            input::stdin_line()
-        }
-    });
+        repl::run(&mut sh)
+    } else {
+        input::run(&mut sh, false, |_, _| input::stdin_line())
+    };
     std::process::exit(code);
 }
