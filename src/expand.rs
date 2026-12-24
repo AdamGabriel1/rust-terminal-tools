@@ -73,7 +73,8 @@ impl Shell {
                     // Em atribuições, `~` também vale depois de `:` (PATH=~/bin:~/x).
                     let mut start = i == 0;
                     let last = i + 1 == word.len();
-                    let mut pieces = if assignment { s.split_inclusive(':') } else { s.split_inclusive('\0') }.peekable();
+                    let mut pieces =
+                        if assignment { s.split_inclusive(':') } else { s.split_inclusive('\0') }.peekable();
                     while let Some(piece) = pieces.next() {
                         let body = piece.strip_suffix(':').filter(|_| assignment).unwrap_or(piece);
                         let closed = last || pieces.peek().is_some() || body.len() < piece.len();
@@ -271,7 +272,9 @@ mod tests {
         let ex = |src: &str| {
             let toks = crate::lexer::tokenize(src).unwrap();
             toks.iter()
-                .flat_map(|t| if let crate::lexer::Tok::Word(w) = &t.tok { sh.expand_word(w) } else { vec![] })
+                .flat_map(
+                    |t| if let crate::lexer::Tok::Word(w) = &t.tok { sh.expand_word(w) } else { vec![] },
+                )
                 .collect::<Vec<_>>()
         };
         assert_eq!(ex("$V"), ["a", "b"]);

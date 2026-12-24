@@ -26,12 +26,7 @@ impl Drop for Tmp {
 }
 
 pub fn feed(mut cmd: Command, script: &str) -> Out {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     // O shell pode sair (exit) antes de ler tudo; EPIPE aqui é normal.
     let _ = child.stdin.take().unwrap().write_all(script.as_bytes());
     let o = child.wait_with_output().unwrap();
@@ -51,4 +46,10 @@ pub fn rsh_in(dir: &Tmp, script: &str) -> Out {
     let mut c = Command::new(env!("CARGO_BIN_EXE_rsh"));
     c.current_dir(&dir.0).env("PWD", &dir.0);
     feed(c, script)
+}
+
+pub fn rsh_c(script: &str) -> Out {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_rsh"));
+    c.args(["-c", script]);
+    feed(c, "")
 }

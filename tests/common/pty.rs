@@ -1,4 +1,5 @@
 //! Um terminal de mentira: o rsh roda nele como se houvesse uma pessoa digitando.
+#![allow(dead_code)]
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;

@@ -1,6 +1,5 @@
 //! Redirecionamentos: abre os arquivos e troca os descritores do processo atual.
 
-use std::io::Write;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use nix::fcntl::{OFlag, open};
@@ -40,7 +39,8 @@ pub struct Saved(Vec<(RawFd, Option<OwnedFd>)>);
 
 impl Saved {
     pub fn save(&mut self, fd: RawFd) -> Result<(), String> {
-        let copy = sys::save_fd(fd).map_err(|e| e.desc().to_string())?;
+        let copy = sys::save_fd(fd)
+            .map_err(|e| format!("não foi possível salvar o descritor {fd}: {}", e.desc()))?;
         self.0.push((fd, copy));
         Ok(())
     }
@@ -48,7 +48,6 @@ impl Saved {
 
 impl Drop for Saved {
     fn drop(&mut self) {
-        let _ = std::io::stdout().flush();
         while let Some((fd, copy)) = self.0.pop() {
             let _ = match copy {
                 Some(c) => sys::dup_onto(c.as_raw_fd(), fd),

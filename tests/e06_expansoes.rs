@@ -5,14 +5,21 @@ use common::{Tmp, rsh, rsh_in};
 fn variaveis_e_ambiente() {
     let r = rsh("X=1\necho $X\nprintenv X\nX=2 printenv X\necho $X\nexport X\nprintenv X\n");
     assert_eq!(r.out, "1\n2\n1\n1\n");
-    assert_eq!(rsh("A='x  y'\necho $A \"$A\"\nB=$A\nexport C=$A\necho \"$B\"\nprintenv C\n").out, "x y x  y\nx  y\nx  y\n");
+    assert_eq!(
+        rsh("A='x  y'\necho $A \"$A\"\nB=$A\nexport C=$A\necho \"$B\"\nprintenv C\n").out,
+        "x y x  y\nx  y\nx  y\n"
+    );
     // As palavras são expandidas antes da atribuição temporária.
     assert_eq!(rsh("X=1\nX=2 echo $X\nHOME=/ cd\npwd\necho $HOME | grep -c /\n").out, "1\n/\n1\n");
 }
 
 #[test]
 fn status_em_variavel() {
-    assert_eq!(rsh("false\necho $?\necho $?\nnao_existe_xyz 2>/dev/null\necho $?\nsh -c 'kill -9 $$'\necho $?\n").out, "1\n0\n127\n137\n");
+    assert_eq!(
+        rsh("false\necho $?\necho $?\nnao_existe_xyz 2>/dev/null\necho $?\nsh -c 'kill -9 $$'\necho $?\n")
+            .out,
+        "1\n0\n127\n137\n"
+    );
 }
 
 #[test]
@@ -29,7 +36,10 @@ fn globbing() {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, "").unwrap();
     }
-    let r = rsh_in(&t, "printf '%s|' *.txt '*.txt' *.nada .o* */*.rs */ [ab].* sub/../a*\nP='*.rs'\necho sub/$P \"$P\"\n");
+    let r = rsh_in(
+        &t,
+        "printf '%s|' *.txt '*.txt' *.nada .o* */*.rs */ [ab].* sub/../a*\nP='*.rs'\necho sub/$P \"$P\"\n",
+    );
     assert_eq!(
         r.out,
         "a.txt|b.txt|c d.txt|*.txt|*.nada|.oculto|sub/x.rs|sub2/y.rs|sub/|sub2/|a.txt|b.txt|sub/../a.txt|sub/x.rs *.rs\n"

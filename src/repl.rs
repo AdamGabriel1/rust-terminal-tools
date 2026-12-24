@@ -41,9 +41,10 @@ impl Completer for ShellHelper {
 fn command_start(before: &str) -> Option<usize> {
     let start = before.rfind([' ', '\t', ';', '|', '&']).map_or(0, |i| i + 1);
     let head = before[..start].trim_end();
-    let after_keyword = head.split([' ', ';']).next_back().is_some_and(|w| {
-        ["if", "then", "elif", "else", "while", "do", "!"].contains(&w)
-    });
+    let after_keyword = head
+        .split([' ', ';'])
+        .next_back()
+        .is_some_and(|w| ["if", "then", "elif", "else", "while", "do", "!"].contains(&w));
     let is_command = head.is_empty() || head.ends_with([';', '|', '&']) || after_keyword;
     (is_command && start < before.len() && !before[start..].contains('/')).then_some(start)
 }

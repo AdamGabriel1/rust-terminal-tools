@@ -22,7 +22,9 @@ fn segundo_plano_sem_terminal() {
 #[test]
 fn nao_ha_zumbis_nem_threads() {
     let s = "true &\ntrue | false &\n".repeat(20);
-    let r = rsh(&format!("{s}sleep 0.2\ntrue\ngrep -l 'State:.Z' /proc/[0-9]*/status 2>/dev/null | xargs -r grep -l \"PPid:.$$\\$\"\ngrep Threads /proc/$$/status\n"));
+    let r = rsh(&format!(
+        "{s}sleep 0.2\ntrue\ngrep -l 'State:.Z' /proc/[0-9]*/status 2>/dev/null | xargs -r grep -l \"PPid:.$$\\$\"\ngrep Threads /proc/$$/status\n"
+    ));
     assert_eq!(r.out, "Threads:\t1\n");
 }
 

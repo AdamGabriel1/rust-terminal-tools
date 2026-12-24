@@ -56,7 +56,8 @@ pub fn run(sh: &mut Shell, strict: bool, mut read: impl FnMut(&mut Shell, bool) 
                 match sh.run_list(&list) {
                     Ok(_) => {}
                     Err(Unwind::Exit(code)) => return code,
-                    Err(Unwind::Interrupt) => {
+                    Err(_) => {
+                        // Ctrl+C. `break` e `continue` já foram tratados nos laços.
                         let _ = writeln!(std::io::stderr());
                         sh.status = 130;
                     }
@@ -72,6 +73,27 @@ pub fn run(sh: &mut Shell, strict: bool, mut read: impl FnMut(&mut Shell, bool) 
         buf.clear();
         if eof && !sh.interactive {
             return sh.status;
+        }
+    }
+}
+
+/// Executa um texto inteiro: `rsh -c` ou arquivo.
+pub fn run_text(sh: &mut Shell, text: &str) -> i32 {
+    let mut lines = text.split_inclusive('\n');
+    run(sh, true, |_, _| lines.next().map_or(Input::Eof, |l| Input::Line(l.into())))
+}
+
+/// `rsh arquivo`: 127 se não existe, 126 se não dá para ler.
+pub fn run_file(sh: &mut Shell, path: &str) -> i32 {
+    match std::fs::read(path).map(String::from_utf8) {
+        Ok(Ok(text)) => run_text(sh, &text),
+        Ok(Err(_)) => {
+            err!("{path}: não é um script de texto em UTF-8");
+            126
+        }
+        Err(e) => {
+            err!("{path}: {e}");
+            if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 }
         }
     }
 }

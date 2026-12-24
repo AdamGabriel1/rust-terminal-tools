@@ -23,6 +23,9 @@ pub enum Unwind {
     Exit(i32),
     /// Ctrl+C no modo interativo: volta ao prompt.
     Interrupt,
+    /// Quantos laços ainda falta atravessar.
+    Break(usize),
+    Continue(usize),
 }
 
 pub type Flow = Result<i32, Unwind>;
@@ -46,6 +49,7 @@ pub struct Shell {
     pub job_control: bool,
     pub tty: Option<OwnedFd>,
     pub termios: Option<Termios>,
+    pub loop_depth: usize,
     /// Já avisou, no comando anterior, que há jobs parados.
     pub exit_warned: bool,
 }
@@ -81,6 +85,7 @@ impl Shell {
             job_control: false,
             tty: None,
             termios: None,
+            loop_depth: 0,
             exit_warned: false,
         };
         sh.set("PWD", sh.cwd.to_string_lossy().into_owned());
@@ -93,10 +98,7 @@ impl Shell {
     }
 
     pub fn set(&mut self, name: &str, value: String) {
-        self.vars
-            .entry(name.into())
-            .or_insert(Var { value: None, exported: false })
-            .value = Some(value);
+        self.vars.entry(name.into()).or_insert(Var { value: None, exported: false }).value = Some(value);
     }
 
     pub fn env(&self) -> Vec<CString> {

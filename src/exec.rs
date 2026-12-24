@@ -6,13 +6,16 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
+use nix::errno::Errno;
 use nix::fcntl::OFlag;
 use nix::unistd::{AccessFlags, access, execve, pipe2, setpgid};
 
 use crate::builtins::Builtin;
 use crate::jobs::State;
 use crate::lexer::{RedirOp, Word};
-use crate::parser::{AndOr, Command, Connector, List, Pipeline, Redirect, Simple, as_assignment, plain};
+use crate::parser::{
+    AndOr, Command, Compound, Connector, List, Pipeline, Redirect, Simple, as_assignment, plain,
+};
 use crate::redirect::Saved;
 use crate::shell::{Flow, Shell, Unwind, Var};
 use crate::{builtins, err, redirect, sys};
@@ -61,10 +64,11 @@ impl Shell {
     }
 
     fn run_pipeline(&mut self, p: &Pipeline) -> Flow {
-        match p.commands.as_slice() {
+        let status = match p.commands.as_slice() {
             [cmd] => self.run_command(cmd, &p.text, false),
             cmds => self.run_job(&p.text, cmds.len(), |sh, i| sh.run_command(&cmds[i], "", true)),
-        }
+        }?;
+        Ok(if p.negated { (status == 0) as i32 } else { status })
     }
 
     /// Cria um job em primeiro plano e espera por ele.
@@ -144,12 +148,23 @@ impl Shell {
         match body(self) {
             Ok(code) | Err(Unwind::Exit(code)) => code,
             Err(Unwind::Interrupt) => 130,
+            // `break` num pipe só encerra o subprocesso.
+            Err(Unwind::Break(_) | Unwind::Continue(_)) => 0,
         }
     }
 
     /// `in_child`: já estamos num processo só deste comando, que pode ser substituído.
     fn run_command(&mut self, cmd: &Command, text: &str, in_child: bool) -> Flow {
-        let Command::Simple(simple) = cmd;
+        let simple = match cmd {
+            Command::Simple(s) => s,
+            Command::Compound(c, redirects) => {
+                let mut saved = Saved::default();
+                return match self.redirect(redirects, Some(&mut saved)) {
+                    Ok(()) => self.run_compound(c),
+                    Err(e) => Ok(report(e)),
+                };
+            }
+        };
         let args = self.expand_args(&simple.words);
         if let Some(name) = args.first() {
             return match builtins::find(name) {
@@ -165,6 +180,62 @@ impl Shell {
         }
         let mut saved = Saved::default();
         Ok(self.redirect(&simple.redirects, Some(&mut saved)).map_or_else(report, |()| 0))
+    }
+
+    fn run_compound(&mut self, c: &Compound) -> Flow {
+        match c {
+            Compound::If { branches, otherwise } => {
+                for (cond, body) in branches {
+                    if self.run_list(cond)? == 0 {
+                        return self.run_list(body);
+                    }
+                }
+                otherwise.as_ref().map_or(Ok(0), |body| self.run_list(body))
+            }
+            Compound::While { cond, body } => {
+                let mut status = 0;
+                while self.iterate(|sh| {
+                    let go = sh.run_list(cond)? == 0;
+                    if go {
+                        status = sh.run_list(body)?;
+                    }
+                    Ok(go)
+                })? {}
+                Ok(status)
+            }
+            Compound::For { var, words, body } => {
+                let items = match words {
+                    Some(w) => self.expand_words(w),
+                    None => self.params[1..].to_vec(),
+                };
+                let mut status = 0;
+                for item in items {
+                    self.set(var, item);
+                    let go = self.iterate(|sh| {
+                        status = sh.run_list(body)?;
+                        Ok(true)
+                    })?;
+                    if !go {
+                        break;
+                    }
+                }
+                Ok(status)
+            }
+        }
+    }
+
+    /// Uma volta de laço. Devolve se o laço continua, já tratando `break` e `continue`.
+    fn iterate(&mut self, turn: impl FnOnce(&mut Shell) -> Result<bool, Unwind>) -> Result<bool, Unwind> {
+        self.loop_depth += 1;
+        let result = turn(self);
+        self.loop_depth -= 1;
+        match result {
+            Err(Unwind::Break(1)) => Ok(false),
+            Err(Unwind::Continue(1)) => Ok(true),
+            Err(Unwind::Break(n)) => Err(Unwind::Break(n - 1)),
+            Err(Unwind::Continue(n)) => Err(Unwind::Continue(n - 1)),
+            other => other,
+        }
     }
 
     /// `export A=$B` não separa o valor em campos (regra de "declaration utility" do POSIX).
@@ -245,7 +316,14 @@ fn exec_program(sh: &Shell, args: &[String]) -> i32 {
         err!("{}: argumento contém byte nulo", args[0]);
         return 126;
     };
-    let Err(e) = execve(&path, &argv, &sh.env());
+    let env = sh.env();
+    let Err(e) = execve(&path, &argv, &env);
+    if e == Errno::ENOEXEC {
+        // Texto executável sem `#!`: POSIX manda interpretar como script. Usamos o próprio rsh.
+        let mut again = vec![c"rsh".to_owned(), path];
+        again.extend(argv.into_iter().skip(1));
+        let _ = execve(c"/proc/self/exe", &again, &env);
+    }
     err!("{}: {}", args[0], e.desc());
     126
 }
@@ -259,9 +337,7 @@ fn find_program(name: &str, path: &str) -> Result<PathBuf, (&'static str, i32)> 
         vec![]
     } else {
         // Entrada vazia no PATH significa o diretório atual.
-        path.split(':')
-            .map(|d| PathBuf::from(if d.is_empty() { "." } else { d }).join(name))
-            .collect()
+        path.split(':').map(|d| PathBuf::from(if d.is_empty() { "." } else { d }).join(name)).collect()
     };
     let mut failure = ("comando não encontrado", 127);
     for p in candidates {

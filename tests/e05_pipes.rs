@@ -41,3 +41,11 @@ fn nao_vaza_descritor() {
     let r = rsh(&format!("{s}ls /proc/self/fd\n"));
     assert_eq!(r.out, "0\n1\n2\n3\n");
 }
+
+#[test]
+fn nao_vaza_descritor_em_lacos() {
+    let r = rsh(
+        "for a in 1 2 3 4 5 6 7 8 9; do for b in 1 2 3 4 5; do cd . >/dev/null 2>&1; true | cd . ; done >/dev/null; done; ls /proc/$$/fd\n",
+    );
+    assert_eq!(r.out, "0\n1\n2\n");
+}

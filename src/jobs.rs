@@ -244,6 +244,10 @@ impl Shell {
                     job.told_stopped = true;
                     let _ = writeln!(std::io::stderr(), "\n{}", line(job, current));
                 }
+                if self.loop_depth > 0 {
+                    // Senão, Ctrl+Z num laço só passaria para a próxima volta.
+                    return Err(Unwind::Interrupt);
+                }
                 Ok(128 + Signal::SIGTSTP as i32)
             }
         }

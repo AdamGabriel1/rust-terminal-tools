@@ -1,17 +1,20 @@
 //! Comandos internos: precisam rodar no próprio shell porque alteram o estado dele.
 
-use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::{err, jobs};
+use nix::errno::Errno;
+
 use crate::shell::{Flow, Shell, Unwind, Var, is_name};
+use crate::{err, jobs};
 
 pub type Builtin = fn(&mut Shell, &[String]) -> Flow;
 
 pub const BUILTINS: &[(&str, Builtin)] = &[
     ("bg", jobs::bg),
+    ("break", |sh, args| leave_loop(sh, "break", args, Unwind::Break)),
     ("cd", cd),
+    ("continue", |sh, args| leave_loop(sh, "continue", args, Unwind::Continue)),
     ("exit", exit),
     ("export", export),
     ("fg", jobs::fg),
@@ -24,16 +27,20 @@ pub fn find(name: &str) -> Option<Builtin> {
     BUILTINS.iter().find(|(n, _)| *n == name).map(|&(_, f)| f)
 }
 
-/// Escreve em stdout e descarrega já: o descritor 1 pode mudar logo depois.
-pub fn print(name: &str, bytes: &[u8]) -> i32 {
-    let mut out = std::io::stdout().lock();
-    match out.write_all(bytes).and_then(|()| out.flush()) {
-        Ok(()) => 0,
-        Err(e) => {
-            err!("{name}: escrita: {e}");
-            1
+/// Escreve em stdout sem buffer. O da biblioteca padrão guardaria os bytes de uma escrita
+/// que falhou e os soltaria depois, já com o descritor 1 apontando para outro lugar.
+pub fn print(name: &str, mut bytes: &[u8]) -> i32 {
+    while !bytes.is_empty() {
+        match nix::unistd::write(std::io::stdout(), bytes) {
+            Ok(n) => bytes = &bytes[n..],
+            Err(Errno::EINTR) => {}
+            Err(e) => {
+                err!("{name}: escrita: {}", e.desc());
+                return 1;
+            }
         }
     }
+    0
 }
 
 /// Resolve `.` e `..` pelo texto, como `cd -L` em POSIX: sair de um link simbólico
@@ -158,6 +165,20 @@ fn unset(sh: &mut Shell, args: &[String]) -> Flow {
         }
     }
     Ok(status)
+}
+
+fn leave_loop(sh: &mut Shell, name: &str, args: &[String], unwind: fn(usize) -> Unwind) -> Flow {
+    let levels = match args {
+        [] => Some(1),
+        [n] => n.parse().ok().filter(|&n| n > 0),
+        _ => None,
+    };
+    match levels {
+        Some(_) if sh.loop_depth == 0 => err!("{name}: só faz sentido dentro de um laço"),
+        Some(n) => return Err(unwind(n.min(sh.loop_depth))),
+        None => err!("{name}: é preciso um número maior que zero"),
+    }
+    Ok(1)
 }
 
 #[cfg(test)]

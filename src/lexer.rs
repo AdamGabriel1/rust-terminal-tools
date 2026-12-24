@@ -369,7 +369,10 @@ mod tests {
         assert_eq!(words("a$B-c"), [vec![lit("a"), v("B", false), lit("-c")]]);
         assert_eq!(words("\"x${B}y$?\""), [vec![quo("x"), v("B", true), quo("y"), v("?", true)]]);
         assert_eq!(words("$12 ${12}"), [vec![v("1", false), lit("2")], vec![v("12", false)]]);
-        assert_eq!(words("$ '$B' \\$B \"$\""), [vec![lit("$")], vec![quo("$B")], vec![quo("$"), lit("B")], vec![quo("$")]]);
+        assert_eq!(
+            words("$ '$B' \\$B \"$\""),
+            [vec![lit("$")], vec![quo("$B")], vec![quo("$"), lit("B")], vec![quo("$")]]
+        );
         for s in ["$(ls)", "`ls`", "${A:-b}", "${}", "\"$(ls)\""] {
             assert!(!tokenize(s).unwrap_err().incomplete, "{s}");
         }
