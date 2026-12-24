@@ -79,3 +79,4 @@ Um dos testes roda mais de 30 trechos no rsh, no `dash` e no `bash` e exige saí
 - **Zumbi é só um status não lido.** Para não deixar nenhum com o prompt parado, é preciso tratar SIGCHLD.
 - **Biblioteca também tem bug.** A `dup2_raw` do nix 0.31 entra em pânico quando `dup2` falha. Um teste de `2>&7` revelou isso.
 - **Buffer de saída e troca de descritor não combinam.** Bytes de uma escrita que falhou podem sair depois, em outro arquivo.
+- **Corrida só aparece com insistência.** Os testes passavam, mas repetidos com a máquina ocupada mostraram que um Ctrl+C dado logo após o Enter podia se perder.

@@ -92,3 +92,8 @@ Cada etapa é um commit. Use `git log --oneline` e `git show` para acompanhar a 
 - `rsh -c 'while true; do pwd; done' | head -1` nunca terminava: SIGPIPE estava ignorado. Agora só o modo interativo ignora.
 - O buffer de stdout podia guardar bytes de uma escrita que falhou. Os builtins passaram a usar `write` direto.
 - `2>&7` com o 7 fechado causava pânico dentro da `dup2_raw` do nix. O rsh chama `libc::dup2`.
+- Um Ctrl+C dado logo depois do Enter podia se perder, e o comando seguia rodando. Havia duas janelas:
+  - no filho, entre assumir o terminal e restaurar o SIGINT. Agora o sinal é restaurado antes;
+  - no shell, entre o Enter e o filho assumir o terminal. Agora o shell repassa o sinal ao job.
+
+  O teste `ctrl_c_durante_a_criacao_do_processo` faz 150 tentativas em instantes diferentes.

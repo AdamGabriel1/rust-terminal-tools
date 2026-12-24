@@ -60,18 +60,34 @@ impl Pty {
 
     /// Espera `text` aparecer e devolve o que veio até ali. Consome a saída.
     pub fn wait(&mut self, text: &str) -> String {
-        let end = Instant::now() + Duration::from_secs(8);
+        let found = self.wait_for(text, Duration::from_secs(8));
+        found.unwrap_or_else(|| panic!("esperando {text:?}; tela: {:?}", self.seen))
+    }
+
+    fn wait_for(&mut self, text: &str, limit: Duration) -> Option<String> {
+        let end = Instant::now() + limit;
         loop {
             if let Some(i) = self.seen.find(text) {
                 let rest = self.seen.split_off(i + text.len());
-                return std::mem::replace(&mut self.seen, rest);
+                return Some(std::mem::replace(&mut self.seen, rest));
             }
             let left = end.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(left) {
-                Ok(b) => self.seen += &String::from_utf8_lossy(&b),
-                Err(e) => panic!("esperando {text:?} ({e}); tela: {:?}", self.seen),
-            }
+            self.seen += &String::from_utf8_lossy(&self.rx.recv_timeout(left).ok()?);
         }
+    }
+
+    /// Ctrl+C, até o próximo prompt. O kernel envia o sinal e só depois descarta a saída
+    /// pendente do terminal, então um prompt rápido pode sumir. Nesse caso, o que vale é não
+    /// haver filho vivo, e um Enter pede outro prompt.
+    pub fn interrupt(&mut self) -> String {
+        self.send("\x03");
+        if let Some(out) = self.wait_for(PROMPT, Duration::from_secs(2)) {
+            return out;
+        }
+        let kids = children(self.child.id());
+        assert!(kids.is_empty(), "Ctrl+C perdido: {kids:?}; tela: {:?}", self.seen);
+        self.send("\r");
+        self.wait(PROMPT)
     }
 
     /// Digita uma linha e devolve a saída até o próximo prompt.
@@ -102,4 +118,21 @@ pub fn children(pid: u32) -> Vec<(u32, char)> {
         }
     }
     v
+}
+
+/// Espera o shell ter `n` filhos, já com o programa carregado e todos num dos `states`.
+/// Pausas fixas falhariam numa máquina ocupada.
+pub fn wait_children(pid: u32, n: usize, states: &str) -> Vec<(u32, char)> {
+    let end = Instant::now() + Duration::from_secs(8);
+    loop {
+        let kids = children(pid);
+        let loaded = |k: &(u32, char)| {
+            std::fs::read_to_string(format!("/proc/{}/comm", k.0)).is_ok_and(|c| c.trim() != "rsh")
+        };
+        if kids.len() == n && kids.iter().all(|k| states.contains(k.1) && loaded(k)) {
+            return kids;
+        }
+        assert!(Instant::now() < end, "esperando {n} filhos em {states:?}: {kids:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

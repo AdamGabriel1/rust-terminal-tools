@@ -5,7 +5,7 @@ use std::os::fd::OwnedFd;
 
 use nix::errno::Errno;
 use nix::libc::{self, c_int};
-use nix::sys::signal::{SigHandler, Signal, kill, killpg};
+use nix::sys::signal::{SigHandler, Signal, kill, killpg, raise};
 use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
 use nix::sys::wait::WaitPidFlag;
 use nix::unistd::{Pid, getpgrp, setpgid, tcgetpgrp, tcsetpgrp};
@@ -13,10 +13,9 @@ use nix::unistd::{Pid, getpgrp, setpgid, tcgetpgrp, tcsetpgrp};
 use crate::shell::{Flow, Shell, Unwind};
 use crate::{builtins, err, sys};
 
-/// Sinais que o shell interativo ignora e que os filhos precisam receber de volta.
-/// SIGTTOU ignorado é o que permite ao shell retomar o terminal estando em segundo plano.
-const IGNORED: [Signal; 5] =
-    [Signal::SIGQUIT, Signal::SIGTSTP, Signal::SIGTTIN, Signal::SIGTTOU, Signal::SIGTERM];
+/// Sinais que o shell interativo ignora e os filhos recebem de volta, além de SIGTTOU, que
+/// ignorado permite ao shell retomar o terminal estando em segundo plano.
+const IGNORED: [Signal; 4] = [Signal::SIGQUIT, Signal::SIGTSTP, Signal::SIGTTIN, Signal::SIGTERM];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum State {
@@ -136,6 +135,7 @@ impl Shell {
             }
         }
         sys::set_signals(&IGNORED, SigHandler::SigIgn);
+        sys::set_signals(&[Signal::SIGTTOU], SigHandler::SigIgn);
         sys::catch_sigint();
         // Falha com EPERM se já somos líder de sessão; nesse caso já somos líder de grupo.
         let _ = setpgid(Pid::from_raw(0), Pid::from_raw(0));
@@ -152,14 +152,22 @@ impl Shell {
     /// processo do job (`None` se for este).
     pub fn enter_child(&mut self, leader: Option<Pid>, background: bool) {
         if self.job_control {
+            // Os sinais voltam ao padrão antes de assumir o terminal. Na ordem inversa, um
+            // Ctrl+C no intervalo cairia no handler herdado do shell e se perderia.
+            sys::set_signals(&[Signal::SIGINT], SigHandler::SigDfl);
+            sys::set_signals(&IGNORED, SigHandler::SigDfl);
+            if sys::take_interrupt() {
+                // Chegou antes da linha acima e o handler herdado o engoliu: repete.
+                let _ = raise(Signal::SIGINT);
+            }
             let me = Pid::this();
             // O pai faz o mesmo setpgid. Quem chegar primeiro resolve, sem corrida.
             let _ = setpgid(me, leader.unwrap_or(me));
             if let Some(tty) = self.tty.as_ref().filter(|_| !background) {
                 let _ = tcsetpgrp(tty, leader.unwrap_or(me));
             }
-            sys::set_signals(&IGNORED, SigHandler::SigDfl);
-            sys::set_signals(&[Signal::SIGINT], SigHandler::SigDfl);
+            // Só este fica para o fim: ignorado, ele permite o tcsetpgrp acima.
+            sys::set_signals(&[Signal::SIGTTOU], SigHandler::SigDfl);
         } else if background {
             // POSIX: sem controle de jobs, Ctrl+C não atinge comandos assíncronos.
             sys::set_signals(&[Signal::SIGINT, Signal::SIGQUIT], SigHandler::SigIgn);
@@ -203,6 +211,14 @@ impl Shell {
 
     /// Espera o job em primeiro plano terminar ou parar e retoma o terminal.
     pub fn wait_foreground(&mut self, id: usize) -> Flow {
+        if let (true, Some(tty), Some(job)) = (self.job_control, &self.tty, self.jobs.get(id)) {
+            // Daqui em diante, Ctrl+C vai direto para o job. O que veio antes chegou ao shell
+            // e está na bandeira; repassa, senão o comando rodaria como se nada houvesse.
+            let _ = tcsetpgrp(tty, job.pgid());
+            if sys::take_interrupt() {
+                let _ = killpg(job.pgid(), Signal::SIGINT);
+            }
+        }
         let flags = if self.job_control { WaitPidFlag::WUNTRACED } else { WaitPidFlag::empty() };
         let state = loop {
             let Some(job) = self.jobs.get(id) else { return Ok(1) };

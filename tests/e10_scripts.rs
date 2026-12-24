@@ -97,14 +97,18 @@ fn ctrl_c_e_ctrl_z_encerram_laco() {
     let t = Tmp::new("lacoc");
     let mut p = pty::Pty::start(&t.0);
     for (script, key) in [
-        ("while true; do sleep 0.05; done", "\x03"),
+        ("while true; do sleep 30; done; echo depois", "\x03"),
         ("while cd .; do cd .; done", "\x03"),
         ("while true; do sleep 30; done", "\x1a"),
     ] {
         p.send(&format!("{script}\r"));
         std::thread::sleep(std::time::Duration::from_millis(300));
-        p.send(key);
-        p.wait(pty::PROMPT);
+        if key == "\x03" {
+            p.interrupt();
+        } else {
+            p.send(key);
+            p.wait(pty::PROMPT);
+        }
         assert!(p.run("echo vivo").contains("vivo"), "{script}");
     }
 }

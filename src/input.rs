@@ -25,6 +25,8 @@ pub fn run(sh: &mut Shell, strict: bool, mut read: impl FnMut(&mut Shell, bool) 
             sh.reap();
             sh.notify();
         }
+        // Antes de ler, não depois: um Ctrl+C logo após o Enter já é para o comando.
+        sys::take_interrupt();
         let mut eof = false;
         match read(sh, !buf.is_empty()) {
             Input::Line(l) => buf += &l,
@@ -52,7 +54,6 @@ pub fn run(sh: &mut Shell, strict: bool, mut read: impl FnMut(&mut Shell, bool) 
                 }
             }
             Ok(list) => {
-                sys::take_interrupt();
                 match sh.run_list(&list) {
                     Ok(_) => {}
                     Err(Unwind::Exit(code)) => return code,
