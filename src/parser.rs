@@ -2,7 +2,12 @@
 
 use crate::lexer::{ParseError, Part, RedirOp, Tok, Token, Word, error, incomplete, tokenize};
 
-pub type List = Vec<Command>;
+pub type List = Vec<Pipeline>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pipeline {
+    pub commands: Vec<Command>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -26,13 +31,11 @@ pub fn parse(src: &str) -> Result<List, ParseError> {
     let mut p = Parser { toks: tokenize(src)?, i: 0, len: src.len() };
     let mut list = List::new();
     loop {
-        while p.peek() == Some(&Tok::Newline) {
-            p.i += 1;
-        }
+        p.skip_newlines();
         if p.peek().is_none() {
             return Ok(list);
         }
-        list.push(p.command()?);
+        list.push(p.pipeline()?);
         if !matches!(p.peek(), None | Some(Tok::Newline)) {
             return p.unexpected();
         }
@@ -59,6 +62,25 @@ impl Parser {
             None => incomplete(self.len, "fim inesperado da entrada"),
             Some(t) => error(self.pos(), format!("{} inesperado", describe(t))),
         }
+    }
+
+    fn skip_newlines(&mut self) {
+        while self.eat(&Tok::Newline) {}
+    }
+
+    fn eat(&mut self, t: &Tok) -> bool {
+        let ok = self.peek() == Some(t);
+        self.i += ok as usize;
+        ok
+    }
+
+    fn pipeline(&mut self) -> Result<Pipeline, ParseError> {
+        let mut commands = vec![self.command()?];
+        while self.eat(&Tok::Pipe) {
+            self.skip_newlines(); // `a |` pode continuar na linha seguinte
+            commands.push(self.command()?);
+        }
+        Ok(Pipeline { commands })
     }
 
     fn command(&mut self) -> Result<Command, ParseError> {
@@ -120,7 +142,7 @@ mod tests {
     use super::*;
 
     fn simple(src: &str) -> Vec<Simple> {
-        parse(src).unwrap().into_iter().map(|Command::Simple(s)| s).collect()
+        parse(src).unwrap().into_iter().flat_map(|p| p.commands).map(|Command::Simple(s)| s).collect()
     }
 
     #[test]
@@ -128,6 +150,14 @@ mod tests {
         let l = simple("a b\n\n c 'd e'\n");
         let words: Vec<_> = l[1].words.iter().map(plain).collect();
         assert_eq!((l.len(), words), (2, vec!["c".to_string(), "d e".into()]));
+    }
+
+    #[test]
+    fn pipes() {
+        assert_eq!(parse("a | b |\n\n c\nd").unwrap()[0].commands.len(), 3);
+        assert!(parse("a |").unwrap_err().incomplete);
+        assert!(!parse("| a").unwrap_err().incomplete);
+        assert!(!parse("a | | b").unwrap_err().incomplete);
     }
 
     #[test]

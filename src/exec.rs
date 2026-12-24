@@ -1,34 +1,99 @@
 use std::ffi::CString;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
 use nix::errno::Errno;
+use nix::fcntl::OFlag;
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{AccessFlags, access, execve};
+use nix::unistd::{AccessFlags, Pid, access, execve, pipe2};
 
-use crate::parser::{Command, List, Redirect, Simple, plain};
+use crate::parser::{Command, List, Pipeline, Redirect, plain};
 use crate::redirect::Saved;
-use crate::shell::{Flow, Shell};
+use crate::shell::{Flow, Shell, Unwind};
 use crate::{builtins, err, redirect, sys};
 
 impl Shell {
     pub fn run_list(&mut self, list: &List) -> Flow {
-        for Command::Simple(cmd) in list {
-            self.status = self.run_simple(cmd)?;
+        for pipeline in list {
+            self.status = self.run_pipeline(pipeline)?;
         }
         Ok(self.status)
     }
 
-    fn run_simple(&mut self, cmd: &Simple) -> Flow {
-        let args: Vec<String> = cmd.words.iter().map(plain).collect();
+    fn run_pipeline(&mut self, p: &Pipeline) -> Flow {
+        if let [cmd] = p.commands.as_slice() {
+            return self.run_command(cmd, false);
+        }
+        let mut pids = Vec::new();
+        let mut input: Option<OwnedFd> = None;
+        let mut failed = false;
+        for (i, cmd) in p.commands.iter().enumerate() {
+            let (next_input, output) = if i + 1 == p.commands.len() {
+                (None, None)
+            } else {
+                match pipe2(OFlag::O_CLOEXEC) {
+                    Ok((r, w)) => (Some(r), Some(w)),
+                    Err(e) => {
+                        err!("pipe: {}", e.desc());
+                        failed = true;
+                        break;
+                    }
+                }
+            };
+            match self.spawn(cmd, input.as_ref(), output.as_ref()) {
+                Some(pid) => pids.push(pid),
+                None => {
+                    failed = true;
+                    break;
+                }
+            }
+            // O pai fecha aqui a entrada antiga e a ponta de escrita (drop). Se ficasse com
+            // a de escrita aberta, o leitor nunca veria fim de arquivo.
+            input = next_input;
+        }
+        drop(input);
+        let last = pids.iter().fold(0, |_, &pid| wait_for(pid));
+        Ok(if failed { 1 } else { last })
+    }
+
+    /// Cria um processo para `cmd`, com stdin/stdout ligados aos pipes indicados.
+    fn spawn(&mut self, cmd: &Command, input: Option<&OwnedFd>, output: Option<&OwnedFd>) -> Option<Pid> {
+        let child = sys::fork_child(|| {
+            // O runtime do Rust ignora SIGPIPE, e SIG_IGN sobreviveria ao execve.
+            sys::default_signals(&[Signal::SIGPIPE]);
+            for (fd, target) in [(input, 0), (output, 1)] {
+                if let Some(Err(e)) = fd.map(|f| sys::dup_onto(f.as_raw_fd(), target)) {
+                    err!("pipe: {}", e.desc());
+                    return 1;
+                }
+            }
+            match self.run_command(cmd, true) {
+                Ok(code) | Err(Unwind::Exit(code)) => code,
+            }
+        });
+        child.map_err(|e| err!("fork: {}", e.desc())).ok()
+    }
+
+    /// `in_child`: já estamos num processo só deste comando, que pode ser substituído.
+    fn run_command(&mut self, cmd: &Command, in_child: bool) -> Flow {
+        let Command::Simple(simple) = cmd;
+        let args: Vec<String> = simple.words.iter().map(plain).collect();
         let builtin = args.first().map(|a| builtins::find(a));
         if let Some(None) = builtin {
-            return Ok(run_external(self, &args, &cmd.redirects));
+            if !in_child {
+                return Ok(self.spawn(cmd, None, None).map_or(1, wait_for));
+            }
+            if let Err(e) = self.redirect(&simple.redirects, None) {
+                err!("{e}");
+                return Ok(1);
+            }
+            return Ok(exec_program(self, &args));
         }
         // Builtin ou só redirecionamentos (`> arq`): roda no shell e depois desfaz.
         let mut saved = Saved::default();
-        if let Err(e) = self.redirect(&cmd.redirects, Some(&mut saved)) {
+        if let Err(e) = self.redirect(&simple.redirects, Some(&mut saved)) {
             err!("{e}");
             return Ok(1);
         }
@@ -51,23 +116,7 @@ impl Shell {
     }
 }
 
-fn run_external(sh: &mut Shell, args: &[String], redirects: &[Redirect]) -> i32 {
-    let child = sys::fork_child(|| {
-        // O runtime do Rust ignora SIGPIPE, e SIG_IGN sobreviveria ao execve.
-        sys::default_signals(&[Signal::SIGPIPE]);
-        if let Err(e) = sh.redirect(redirects, None) {
-            err!("{e}");
-            return 1;
-        }
-        exec_program(sh, args)
-    });
-    let pid = match child {
-        Ok(pid) => pid,
-        Err(e) => {
-            err!("fork: {}", e.desc());
-            return 1;
-        }
-    };
+fn wait_for(pid: Pid) -> i32 {
     loop {
         match waitpid(pid, None) {
             Ok(WaitStatus::Exited(_, code)) => return code,
