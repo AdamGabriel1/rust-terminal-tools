@@ -11,15 +11,25 @@ use nix::unistd::{AccessFlags, Pid, access, execve, pipe2};
 
 use crate::builtins::Builtin;
 use crate::lexer::Word;
-use crate::parser::{Command, List, Pipeline, Redirect, Simple, as_assignment, plain};
+use crate::parser::{AndOr, Command, Connector, List, Pipeline, Redirect, Simple, as_assignment, plain};
 use crate::redirect::Saved;
 use crate::shell::{Flow, Shell, Unwind, Var};
 use crate::{builtins, err, redirect, sys};
 
 impl Shell {
     pub fn run_list(&mut self, list: &List) -> Flow {
-        for pipeline in list {
-            self.status = self.run_pipeline(pipeline)?;
+        for and_or in list {
+            self.run_and_or(and_or)?;
+        }
+        Ok(self.status)
+    }
+
+    fn run_and_or(&mut self, a: &AndOr) -> Flow {
+        self.status = self.run_pipeline(&a.first)?;
+        for (op, pipeline) in &a.rest {
+            if (*op == Connector::And) == (self.status == 0) {
+                self.status = self.run_pipeline(pipeline)?;
+            }
         }
         Ok(self.status)
     }

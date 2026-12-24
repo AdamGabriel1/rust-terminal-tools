@@ -3,7 +3,21 @@
 use crate::lexer::{ParseError, Part, RedirOp, Tok, Token, Word, error, incomplete, tokenize};
 use crate::shell::is_name;
 
-pub type List = Vec<Pipeline>;
+/// Comandos separados por `;` ou nova linha.
+pub type List = Vec<AndOr>;
+
+/// `a && b || c`: precedência igual, associativa à esquerda.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AndOr {
+    pub first: Pipeline,
+    pub rest: Vec<(Connector, Pipeline)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Connector {
+    And,
+    Or,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pipeline {
@@ -37,8 +51,8 @@ pub fn parse(src: &str) -> Result<List, ParseError> {
         if p.peek().is_none() {
             return Ok(list);
         }
-        list.push(p.pipeline()?);
-        if !matches!(p.peek(), None | Some(Tok::Newline)) {
+        list.push(p.and_or()?);
+        if !p.eat(&Tok::Semi) && !matches!(p.peek(), None | Some(Tok::Newline)) {
             return p.unexpected();
         }
     }
@@ -74,6 +88,22 @@ impl Parser {
         let ok = self.peek() == Some(t);
         self.i += ok as usize;
         ok
+    }
+
+    fn and_or(&mut self) -> Result<AndOr, ParseError> {
+        let first = self.pipeline()?;
+        let mut rest = Vec::new();
+        loop {
+            let op = if self.eat(&Tok::AndIf) {
+                Connector::And
+            } else if self.eat(&Tok::OrIf) {
+                Connector::Or
+            } else {
+                return Ok(AndOr { first, rest });
+            };
+            self.skip_newlines();
+            rest.push((op, self.pipeline()?));
+        }
     }
 
     fn pipeline(&mut self) -> Result<Pipeline, ParseError> {
@@ -160,7 +190,7 @@ mod tests {
     use super::*;
 
     fn simple(src: &str) -> Vec<Simple> {
-        parse(src).unwrap().into_iter().flat_map(|p| p.commands).map(|Command::Simple(s)| s).collect()
+        parse(src).unwrap().into_iter().flat_map(|a| a.first.commands).map(|Command::Simple(s)| s).collect()
     }
 
     #[test]
@@ -180,8 +210,19 @@ mod tests {
     }
 
     #[test]
+    fn operadores_logicos() {
+        let l = parse("a && b || c; d;\ne &&\n\n f").unwrap();
+        let ops: Vec<Vec<_>> = l.iter().map(|a| a.rest.iter().map(|r| r.0).collect()).collect();
+        assert_eq!(ops, [vec![Connector::And, Connector::Or], vec![], vec![Connector::And]]);
+        assert!(parse("a &&\n").unwrap_err().incomplete);
+        for s in ["; a", "a ; ; b", "&& a", "a && ; b", "a || && b"] {
+            assert!(!parse(s).unwrap_err().incomplete, "{s}");
+        }
+    }
+
+    #[test]
     fn pipes() {
-        assert_eq!(parse("a | b |\n\n c\nd").unwrap()[0].commands.len(), 3);
+        assert_eq!(parse("a | b |\n\n c\nd").unwrap()[0].first.commands.len(), 3);
         assert!(parse("a |").unwrap_err().incomplete);
         assert!(!parse("| a").unwrap_err().incomplete);
         assert!(!parse("a | | b").unwrap_err().incomplete);
