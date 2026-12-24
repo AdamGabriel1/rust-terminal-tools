@@ -7,13 +7,28 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{AccessFlags, access, execve};
 
-use crate::{err, sys};
+use crate::parser::{Command, List, plain};
+use crate::shell::{Flow, Shell};
+use crate::{builtins, err, sys};
 
-pub fn run_external(args: &[String]) -> i32 {
+impl Shell {
+    pub fn run_list(&mut self, list: &List) -> Flow {
+        for Command::Simple(cmd) in list {
+            let args: Vec<String> = cmd.words.iter().map(plain).collect();
+            self.status = match builtins::find(&args[0]) {
+                Some(f) => f(self, &args[1..])?,
+                None => run_external(self, &args),
+            };
+        }
+        Ok(self.status)
+    }
+}
+
+fn run_external(sh: &Shell, args: &[String]) -> i32 {
     let child = sys::fork_child(|| {
         // O runtime do Rust ignora SIGPIPE, e SIG_IGN sobreviveria ao execve.
         sys::default_signals(&[Signal::SIGPIPE]);
-        exec_program(args)
+        exec_program(sh, args)
     });
     let pid = match child {
         Ok(pid) => pid,
@@ -36,27 +51,20 @@ pub fn run_external(args: &[String]) -> i32 {
 }
 
 /// Substitui o processo atual. Só retorna (com o código de erro POSIX) se falhar.
-fn exec_program(args: &[String]) -> i32 {
-    let path = match find_program(&args[0], &std::env::var("PATH").unwrap_or_default()) {
+fn exec_program(sh: &Shell, args: &[String]) -> i32 {
+    let path = match find_program(&args[0], sh.get("PATH").unwrap_or_default()) {
         Ok(p) => p,
         Err((msg, code)) => {
             err!("{}: {msg}", args[0]);
             return code;
         }
     };
-    let env: Vec<CString> = std::env::vars_os()
-        .filter_map(|(mut k, v)| {
-            k.push("=");
-            k.push(v);
-            CString::new(k.into_vec()).ok()
-        })
-        .collect();
     let argv: Result<Vec<CString>, _> = args.iter().map(|a| CString::new(a.as_str())).collect();
     let (Ok(argv), Ok(path)) = (argv, CString::new(path.into_os_string().into_vec())) else {
         err!("{}: argumento contém byte nulo", args[0]);
         return 126;
     };
-    let Err(e) = execve(&path, &argv, &env);
+    let Err(e) = execve(&path, &argv, &sh.env());
     err!("{}: {}", args[0], e.desc());
     126
 }
