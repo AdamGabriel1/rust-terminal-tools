@@ -7,27 +7,58 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{AccessFlags, access, execve};
 
-use crate::parser::{Command, List, plain};
+use crate::parser::{Command, List, Redirect, Simple, plain};
+use crate::redirect::Saved;
 use crate::shell::{Flow, Shell};
-use crate::{builtins, err, sys};
+use crate::{builtins, err, redirect, sys};
 
 impl Shell {
     pub fn run_list(&mut self, list: &List) -> Flow {
         for Command::Simple(cmd) in list {
-            let args: Vec<String> = cmd.words.iter().map(plain).collect();
-            self.status = match builtins::find(&args[0]) {
-                Some(f) => f(self, &args[1..])?,
-                None => run_external(self, &args),
-            };
+            self.status = self.run_simple(cmd)?;
         }
         Ok(self.status)
     }
+
+    fn run_simple(&mut self, cmd: &Simple) -> Flow {
+        let args: Vec<String> = cmd.words.iter().map(plain).collect();
+        let builtin = args.first().map(|a| builtins::find(a));
+        if let Some(None) = builtin {
+            return Ok(run_external(self, &args, &cmd.redirects));
+        }
+        // Builtin ou só redirecionamentos (`> arq`): roda no shell e depois desfaz.
+        let mut saved = Saved::default();
+        if let Err(e) = self.redirect(&cmd.redirects, Some(&mut saved)) {
+            err!("{e}");
+            return Ok(1);
+        }
+        match builtin.flatten() {
+            Some(f) => f(self, &args[1..]),
+            None => Ok(0),
+        }
+    }
+
+    /// Aplica em ordem: `>f 2>&1` e `2>&1 >f` são diferentes. No shell é preciso
+    /// salvar os originais; num filho, não.
+    fn redirect(&mut self, rs: &[Redirect], mut saved: Option<&mut Saved>) -> Result<(), String> {
+        for r in rs {
+            if let Some(s) = &mut saved {
+                s.save(r.fd)?;
+            }
+            redirect::apply(r.fd, r.op, &plain(&r.target))?;
+        }
+        Ok(())
+    }
 }
 
-fn run_external(sh: &Shell, args: &[String]) -> i32 {
+fn run_external(sh: &mut Shell, args: &[String], redirects: &[Redirect]) -> i32 {
     let child = sys::fork_child(|| {
         // O runtime do Rust ignora SIGPIPE, e SIG_IGN sobreviveria ao execve.
         sys::default_signals(&[Signal::SIGPIPE]);
+        if let Err(e) = sh.redirect(redirects, None) {
+            err!("{e}");
+            return 1;
+        }
         exec_program(sh, args)
     });
     let pid = match child {

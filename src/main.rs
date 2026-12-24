@@ -4,6 +4,7 @@ mod builtins;
 mod exec;
 mod lexer;
 mod parser;
+mod redirect;
 mod shell;
 mod sys;
 
