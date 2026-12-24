@@ -2,12 +2,13 @@ mod config;
 mod home;
 mod init;
 mod lock;
+mod maintenance;
 mod mise;
 mod node;
 mod project;
 mod python;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use config::{CONFIG_FILE, Lang};
 use home::Home;
@@ -59,6 +60,19 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         comando: Vec<String>,
     },
+    /// Procura ferramentas ausentes, conflitos e problemas no lock
+    Doctor,
+    /// Mostra o espaço usado e o economizado
+    Du,
+    /// Remove o que nenhum projeto usa
+    Gc {
+        /// Só mostra o que seria removido
+        #[arg(long)]
+        dry_run: bool,
+        /// Não pede confirmação
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -100,6 +114,12 @@ fn execute(cmd: Cmd) -> Result<()> {
             let home = Home::open()?;
             Project::open(&home, &cwd)?.run(&home, &comando)
         }
+        Cmd::Doctor => match maintenance::doctor(&Home::open()?, &cwd)? {
+            0 => Ok(()),
+            n => bail!("{n} problema(s) encontrado(s)"),
+        },
+        Cmd::Du => maintenance::du(&Home::open()?),
+        Cmd::Gc { dry_run, yes } => maintenance::gc(&Home::open()?, dry_run, yes),
     }
 }
 

@@ -69,6 +69,13 @@ pub fn install(home: &Home, dir: &Path, version: &str, offline: bool) -> Result<
     Ok(())
 }
 
+pub fn store_prune(home: &Home) -> Command {
+    let mut c = home::clean_command(home::PNPM.name);
+    c.args(["store", "prune", "--store-dir"]).arg(home.pnpm_store());
+    c.arg("--state-dir").arg(home.dir.join("pnpm-state")).env("pnpm_config_cache_dir", home.dir.join("pnpm-cache"));
+    c
+}
+
 fn ignored_builds(dir: &Path) -> Vec<String> {
     let text = fs::read_to_string(modules(dir).join(".modules.yaml")).unwrap_or_default();
     let doc: Value = serde_yaml_ng::from_str(&text).unwrap_or_default();

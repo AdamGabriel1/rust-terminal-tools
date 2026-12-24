@@ -107,6 +107,13 @@ fn walk(table: &toml::Table) -> Result<()> {
     Ok(())
 }
 
+/// Nomes dos pacotes do lock, usados pelo gc.
+pub fn packages(text: &str) -> Vec<String> {
+    let doc: toml::Table = toml::from_str(text).unwrap_or_default();
+    let list = doc.get("package").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+    list.iter().filter_map(|p| Some(p.get("name")?.as_str()?.to_string())).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
