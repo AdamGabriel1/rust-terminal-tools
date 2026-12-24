@@ -1,6 +1,6 @@
 //! doctor, du e gc.
 
-use crate::config::{self, CONFIG_FILE, Lang};
+use crate::config::{self, CONFIG_FILE};
 use crate::home::{self, Home, MISE, PNPM, Tool, UV};
 use crate::lock::{LOCK_FILE, Lock, sha256};
 use crate::project::{Project, State, confirm};
@@ -26,7 +26,9 @@ pub fn doctor(home: &Home, cwd: &Path) -> Result<usize> {
     };
 
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        report(Err(anyhow::anyhow!("este sistema não é suportado: por enquanto, só Linux x86_64")));
+        report(Err(anyhow::anyhow!(
+            "este sistema não é suportado: por enquanto, só Linux x86_64"
+        )));
     }
     for tool in [MISE, UV, PNPM] {
         report(check_tool(&tool));
@@ -61,7 +63,14 @@ fn check_tool(tool: &Tool) -> Result<String> {
     let v = parse_version(&out).with_context(|| format!("não entendi a versão do {}: {out:?}", tool.name))?;
     if v < tool.min {
         let [a, b, c] = tool.min;
-        bail!("{} {}.{}.{} é antigo; atualize para {a}.{b}.{c} ou mais novo ({})", tool.name, v[0], v[1], v[2], tool.site);
+        bail!(
+            "{} {}.{}.{} é antigo; atualize para {a}.{b}.{c} ou mais novo ({})",
+            tool.name,
+            v[0],
+            v[1],
+            v[2],
+            tool.site
+        );
     }
     Ok(format!("{} {}.{}.{}", tool.name, v[0], v[1], v[2]))
 }
@@ -69,14 +78,21 @@ fn check_tool(tool: &Tool) -> Result<String> {
 /// Primeira palavra no formato x.y.z.
 fn parse_version(text: &str) -> Option<[u32; 3]> {
     text.split_whitespace().find_map(|word| {
-        let parts: Vec<u32> = word.trim_start_matches('v').split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+        let parts: Vec<u32> = word
+            .trim_start_matches('v')
+            .split('.')
+            .map(|p| p.parse().ok())
+            .collect::<Option<_>>()?;
         parts.try_into().ok()
     })
 }
 
 fn check_permissions(dir: &Path) -> Result<String> {
     if fs::metadata(dir)?.permissions().mode() & 0o022 != 0 {
-        bail!("outros usuários podem gravar em {0}. Rode: chmod go-w {0}", dir.display());
+        bail!(
+            "outros usuários podem gravar em {0}. Rode: chmod go-w {0}",
+            dir.display()
+        );
     }
     Ok(format!("pasta de dados: {}", dir.display()))
 }
@@ -84,7 +100,9 @@ fn check_permissions(dir: &Path) -> Result<String> {
 fn check_lock(p: &Project) -> Result<String> {
     match Lock::load(&p.root)? {
         None => bail!("{LOCK_FILE} não existe. Rode `polyenv sync` e versione o arquivo"),
-        Some(l) if !l.matches(&p.config)? => bail!("{LOCK_FILE} desatualizado. Rode `polyenv sync`"),
+        Some(l) if !l.matches(&p.config)? || !l.matches_files(&p.root, &p.config)? => {
+            bail!("{LOCK_FILE} desatualizado. Rode `polyenv sync`")
+        }
         Some(_) => Ok(format!("{LOCK_FILE} válido e em dia")),
     }
 }
@@ -92,13 +110,17 @@ fn check_lock(p: &Project) -> Result<String> {
 fn check_environment(home: &Home, p: &Project) -> Result<String> {
     let state = State::load(&p.dir);
     let current = fs::read(p.root.join(LOCK_FILE)).is_ok_and(|t| state.lock_sha == sha256(t));
-    let tools_present = state.tools.iter().filter_map(|t| t.split_once('@')).all(|(t, v)| home.tool_dir(t, v).is_dir());
-    let has = |lang, path: PathBuf, needed: bool| !p.config.contains_key(&lang) || !needed || path.exists();
-    let node_deps = p.config.get(&Lang::Node).is_some_and(|lc| !lc.dependencies.is_empty());
-    let envs_present = has(Lang::Python, python::venv(&p.dir).join("bin/python"), true)
-        && has(Lang::Node, node::modules(&p.dir), node_deps)
-        && (!node_deps || fs::read_link(p.root.join("node_modules")).is_ok_and(|t| t == node::modules(&p.dir)));
-    if !current || !tools_present || !envs_present {
+    let tools_present = state
+        .tools
+        .iter()
+        .filter_map(|t| t.split_once('@'))
+        .all(|(t, v)| home.tool_dir(t, v).is_dir());
+    let versions = Lock::load(&p.root)
+        .ok()
+        .flatten()
+        .map(|l| l.languages)
+        .unwrap_or_default();
+    if !current || !tools_present || !p.contexts(home, &versions, true).all(|(a, cx)| a.installed(&cx)) {
         bail!("ambiente incompleto ou diferente do lock. Rode `polyenv sync`");
     }
     Ok(format!("ambiente instalado: {}", state.tools.join(", ")))
@@ -109,9 +131,12 @@ fn manifest_conflicts(p: &Project) -> Result<Vec<String>> {
     let (detected, _) = init::detect(&p.root)?;
     let mut out = Vec::new();
     for (lang, manifest) in detected {
-        let file = if lang == Lang::Python { "pyproject.toml" } else { "package.json" };
+        let file = init::manifest(lang);
         let Some(ours) = p.config.get(&lang) else {
-            out.push(format!("existe um {file}, mas [{}] não está no {CONFIG_FILE}", lang.name()));
+            out.push(format!(
+                "existe um {file}, mas [{}] não está no {CONFIG_FILE}",
+                lang.name()
+            ));
             continue;
         };
         for (name, spec) in manifest.dependencies {
@@ -142,7 +167,12 @@ fn disk_usage(path: &Path, seen: &mut Option<HashSet<(u64, u64)>>) -> u64 {
     }
     let children = if meta.is_dir() { fs::read_dir(path).ok() } else { None };
     meta.blocks() * 512
-        + children.into_iter().flatten().flatten().map(|e| disk_usage(&e.path(), seen)).sum::<u64>()
+        + children
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| disk_usage(&e.path(), seen))
+            .sum::<u64>()
 }
 
 pub fn human(bytes: u64) -> String {
@@ -161,30 +191,51 @@ pub fn du(home: &Home) -> Result<()> {
     println!("Se cada projeto tivesse a própria cópia de tudo:");
     for (dir, state) in projects(home)? {
         let mut paths = vec![dir];
-        paths.extend(state.tools.iter().filter_map(|t| t.split_once('@')).map(|(t, v)| home.tool_dir(t, v)));
+        paths.extend(
+            state
+                .tools
+                .iter()
+                .filter_map(|t| t.split_once('@'))
+                .map(|(t, v)| home.tool_dir(t, v)),
+        );
         let alone: u64 = paths.iter().map(|p| disk_usage(p, &mut Some(HashSet::new()))).sum();
         used_by_projects += paths.iter().map(|p| disk_usage(p, &mut shared)).sum::<u64>();
         separate += alone;
         println!("  {:>10}  {}", human(alone), state.root);
     }
     println!("  {:>10}  soma", human(separate));
-    println!("Com compartilhamento, os mesmos arquivos ocupam {}.", human(used_by_projects));
+    println!(
+        "Com compartilhamento, os mesmos arquivos ocupam {}.",
+        human(used_by_projects)
+    );
     println!("Economizado: {}", human(separate - used_by_projects));
     let total = disk_usage(&home.dir, &mut Some(HashSet::new()));
     println!("\nTotal ocupado em {}: {}", home.dir.display(), human(total));
-    println!("(inclui {} de caches e versões sem uso pelos projetos acima)", human(total.saturating_sub(used_by_projects)));
+    println!(
+        "(inclui {} de caches e versões sem uso pelos projetos acima)",
+        human(total.saturating_sub(used_by_projects))
+    );
     Ok(())
 }
 
 fn projects(home: &Home) -> Result<Vec<(PathBuf, State)>> {
-    let mut out: Vec<_> = subdirs(&home.projects()).into_iter().map(|d| { let s = State::load(&d); (d, s) }).collect();
+    let mut out: Vec<_> = subdirs(&home.projects())
+        .into_iter()
+        .map(|d| {
+            let s = State::load(&d);
+            (d, s)
+        })
+        .collect();
     out.sort_by(|a, b| a.1.root.cmp(&b.1.root));
     Ok(out)
 }
 
 fn subdirs(path: &Path) -> Vec<PathBuf> {
     let entries = fs::read_dir(path).into_iter().flatten().flatten();
-    entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect()
+    entries
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
 }
 
 fn file_name(path: &Path) -> String {
@@ -199,6 +250,8 @@ struct Garbage {
     /// "python@3.12.1" -> pasta
     tools: BTreeMap<String, PathBuf>,
     python_packages: BTreeSet<String>,
+    /// Caches de Go e Rust, quando nenhum projeto usa a linguagem.
+    caches: Vec<PathBuf>,
 }
 
 /// Só decide; não apaga nada.
@@ -226,16 +279,32 @@ fn find_garbage(home: &Home) -> Result<Garbage> {
         for version in subdirs(&tool) {
             let id = format!("{}@{}", file_name(&tool), file_name(&version));
             if !used_tools.contains(&id) {
-                garbage.tools.insert(id, version);
+                garbage
+                    .tools
+                    .insert(id, home.tool_dir(&file_name(&tool), &file_name(&version)));
             }
+        }
+    }
+    // shortcut: Go e Cargo não dizem qual pacote é de qual projeto, então o cache sai inteiro ou fica;
+    // rever quando `cargo clean gc` ou equivalente for estável.
+    for (tool, caches) in [("go", ["go-mod", "go-build"].as_slice()), ("rust", &["cargo"])] {
+        if !used_tools.iter().any(|t| t.starts_with(&format!("{tool}@"))) {
+            garbage
+                .caches
+                .extend(caches.iter().map(|c| home.dir.join(c)).filter(|p| p.is_dir()));
         }
     }
     // Só lê os nomes; quem apaga é `uv cache clean`. Se o uv mudar o formato, nada é listado.
     for bucket in subdirs(&home.dir.join("uv-cache")) {
         let name = file_name(&bucket);
         if name.starts_with("wheels-") || name.starts_with("sdists-") {
-            let names = subdirs(&bucket.join("pypi")).iter().map(|p| file_name(p)).collect::<Vec<_>>();
-            garbage.python_packages.extend(names.into_iter().filter(|n| !used_packages.contains(n)));
+            let names = subdirs(&bucket.join("pypi"))
+                .iter()
+                .map(|p| file_name(p))
+                .collect::<Vec<_>>();
+            garbage
+                .python_packages
+                .extend(names.into_iter().filter(|n| !used_packages.contains(n)));
         }
     }
     Ok(garbage)
@@ -249,13 +318,23 @@ pub fn gc(home: &Home, dry_run: bool, yes: bool) -> Result<()> {
     println!("Sem uso por nenhum projeto:");
     for dir in &garbage.projects {
         let root = State::load(dir).root;
-        println!("  ambiente de {} (o projeto não existe mais): {}", if root.is_empty() { "?" } else { &root }, size(dir));
+        println!(
+            "  ambiente de {} (o projeto não existe mais): {}",
+            if root.is_empty() { "?" } else { &root },
+            size(dir)
+        );
     }
     for (id, dir) in &garbage.tools {
         println!("  {id}: {}", size(dir));
     }
     if !garbage.tools.is_empty() {
-        println!("  instaladores baixados pelo mise: {}", size(&home.dir.join("mise-cache")));
+        println!(
+            "  instaladores baixados pelo mise: {}",
+            size(&home.dir.join("mise-cache"))
+        );
+    }
+    for dir in &garbage.caches {
+        println!("  cache {}: {}", file_name(dir), size(dir));
     }
     if !garbage.python_packages.is_empty() {
         let names: Vec<_> = garbage.python_packages.iter().map(String::as_str).collect();
@@ -288,12 +367,23 @@ pub fn gc(home: &Home, dry_run: bool, yes: bool) -> Result<()> {
         fs::remove_dir_all(dir).with_context(|| format!("não consegui apagar {}", dir.display()))?;
     }
     if !garbage.tools.is_empty() {
-        home::run(home.mise(&home.projects(), true).arg("uninstall").args(garbage.tools.keys()))?;
+        home::run(
+            home.mise(&home.projects(), true)
+                .arg("uninstall")
+                .args(garbage.tools.keys()),
+        )?;
         home::run(home.mise(&home.projects(), true).args(["cache", "clear"]))?;
+    }
+    for dir in &garbage.caches {
+        fs::remove_dir_all(dir).with_context(|| format!("não consegui apagar {}", dir.display()))?;
     }
     if home.dir.join("uv-cache").is_dir() {
         if !garbage.python_packages.is_empty() {
-            home::run(home.uv(&home.dir, true).args(["cache", "clean"]).args(&garbage.python_packages))?;
+            home::run(
+                home.uv(&home.dir, true)
+                    .args(["cache", "clean"])
+                    .args(&garbage.python_packages),
+            )?;
         }
         home::run(home.uv(&home.dir, true).args(["cache", "prune"]))?;
     }
@@ -330,7 +420,9 @@ mod tests {
     #[test]
     fn gc_preserva_o_que_projeto_vivo_usa() {
         let d = tempfile::tempdir().unwrap();
-        let home = Home { dir: d.path().join("home") };
+        let home = Home {
+            dir: d.path().join("home"),
+        };
         let project = |id: &str, tools: &[&str], alive: bool| {
             let (dir, root) = (home.projects().join(id), d.path().join(id));
             fs::create_dir_all(dir.join("python")).unwrap();
@@ -339,7 +431,11 @@ mod tests {
                 fs::write(root.join(CONFIG_FILE), "").unwrap();
             }
             let tools: Vec<String> = tools.iter().map(|t| t.to_string()).collect();
-            let state = State { root: root.to_str().unwrap().into(), tools, ..Default::default() };
+            let state = State {
+                root: root.to_str().unwrap().into(),
+                tools,
+                ..Default::default()
+            };
             fs::write(dir.join("state.toml"), toml::to_string(&state).unwrap()).unwrap();
             fs::write(dir.join("python/uv.lock"), format!("[[package]]\nname = \"so-{id}\"\n")).unwrap();
         };

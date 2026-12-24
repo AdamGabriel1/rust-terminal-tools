@@ -1,4 +1,6 @@
+mod adapter;
 mod config;
+mod go;
 mod home;
 mod init;
 mod lock;
@@ -7,7 +9,9 @@ mod mise;
 mod node;
 mod project;
 mod python;
+mod rust;
 
+use adapter::adapter;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use config::{CONFIG_FILE, Lang};
@@ -16,7 +20,7 @@ use project::{Project, SyncOptions};
 use std::path::Path;
 use std::process::ExitCode;
 
-/// Gerencia linguagens, versões e dependências por projeto com mise, uv e pnpm.
+/// Gerencia linguagens, versões e dependências por projeto com mise, uv e pnpm
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -26,10 +30,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Cria o polyenv.toml, aproveitando package.json e pyproject.toml
+    /// Cria o polyenv.toml, aproveitando pyproject.toml, package.json, go.mod e Cargo.toml
     Init,
     /// Adiciona pacotes: `add python "requests>=2.32"`, `add node left-pad@^1.3.0`
     Add {
+        /// python, node, go ou rust
         linguagem: String,
         #[arg(required = true)]
         pacotes: Vec<String>,
@@ -39,6 +44,7 @@ enum Cmd {
     },
     /// Remove pacotes
     Remove {
+        /// python, node, go ou rust
         linguagem: String,
         #[arg(required = true)]
         pacotes: Vec<String>,
@@ -75,8 +81,22 @@ enum Cmd {
     },
 }
 
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // SIGPIPE volta ao padrão do Unix: sem isto, `polyenv du | head` termina em panic.
+    // SAFETY: 13 é SIGPIPE e 0 é SIG_DFL no Linux; nenhuma outra thread existe ainda.
+    unsafe { signal(13, 0) };
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) if !e.use_stderr() => e.exit(),
+        Err(e) => {
+            eprintln!("erro: {}", usage_error(&e));
+            return ExitCode::from(2);
+        }
+    };
     match execute(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -86,28 +106,75 @@ fn main() -> ExitCode {
     }
 }
 
+fn usage_error(e: &clap::Error) -> String {
+    use clap::error::{ContextKind::*, ErrorKind};
+    let what = |k| e.get(k).map(|v| v.to_string()).unwrap_or_default();
+    let problem = match e.kind() {
+        ErrorKind::InvalidSubcommand => format!("comando desconhecido: {}", what(InvalidSubcommand)),
+        ErrorKind::UnknownArgument => format!("opção desconhecida: {}", what(InvalidArg)),
+        ErrorKind::MissingRequiredArgument => format!("faltou informar: {}", what(InvalidArg)),
+        _ => "comando incompleto ou inválido".into(),
+    };
+    format!("{problem}. Veja as opções com `polyenv --help` ou `polyenv <comando> --help`.")
+}
+
 fn execute(cmd: Cmd) -> Result<()> {
     let cwd = std::env::current_dir().context("não consegui descobrir a pasta atual")?;
     match cmd {
         Cmd::Init => init::run(&cwd),
-        Cmd::Add { linguagem, pacotes, allow_scripts } => {
+        Cmd::Add {
+            linguagem,
+            pacotes,
+            allow_scripts,
+        } => {
             let lang = Lang::parse(&linguagem)?;
-            let deps = pacotes.iter().map(|p| config::split_requirement(lang, p)).collect::<Result<Vec<_>>>()?;
+            let deps = pacotes
+                .iter()
+                .map(|p| config::split_requirement(lang, p))
+                .collect::<Result<Vec<_>>>()?;
             let approve = if allow_scripts {
-                deps.iter().map(|(n, _)| format!("{}:{}", lang.name(), config::base_name(n))).collect()
+                deps.iter()
+                    .map(|(n, _)| format!("{}:{}", lang.name(), config::base_name(n)))
+                    .collect()
             } else {
                 Vec::new()
             };
-            let opts = SyncOptions { approve, ..Default::default() };
+            let opts = SyncOptions {
+                approve,
+                ..Default::default()
+            };
+            if !adapter(lang).manifests().is_empty() {
+                if allow_scripts {
+                    bail!("--allow-scripts só vale para python e node");
+                }
+                return edit_manifest_and_sync(&cwd, lang, &pacotes, false);
+            }
             edit_and_sync(&cwd, &opts, |text| config::with_added(text, lang, &deps, allow_scripts))
         }
         Cmd::Remove { linguagem, pacotes } => {
             let lang = Lang::parse(&linguagem)?;
-            edit_and_sync(&cwd, &SyncOptions::default(), |text| config::with_removed(text, lang, &pacotes))
+            for p in &pacotes {
+                config::split_requirement(lang, p)?;
+            }
+            if !adapter(lang).manifests().is_empty() {
+                return edit_manifest_and_sync(&cwd, lang, &pacotes, true);
+            }
+            edit_and_sync(&cwd, &SyncOptions::default(), |text| {
+                config::with_removed(text, lang, &pacotes)
+            })
         }
-        Cmd::Sync { offline, locked, allow_scripts } => {
+        Cmd::Sync {
+            offline,
+            locked,
+            allow_scripts,
+        } => {
             let home = Home::open()?;
-            let opts = SyncOptions { offline, locked, approve_all: allow_scripts, ..Default::default() };
+            let opts = SyncOptions {
+                offline,
+                locked,
+                approve_all: allow_scripts,
+                ..Default::default()
+            };
             Project::open(&home, &cwd)?.sync(&home, &opts)
         }
         Cmd::Run { comando } => {
@@ -133,6 +200,32 @@ fn edit_and_sync(cwd: &Path, opts: &SyncOptions, edit: impl Fn(&str) -> Result<S
     if result.is_err() {
         config::write_atomic(&path, &before)?;
         eprintln!("O {CONFIG_FILE} foi restaurado como estava.");
+    }
+    result
+}
+
+/// Go e Rust: quem muda são os arquivos do projeto; em caso de falha eles voltam ao que eram.
+fn edit_manifest_and_sync(cwd: &Path, lang: Lang, packages: &[String], remove: bool) -> Result<()> {
+    let home = Home::open()?;
+    let project = Project::open(&home, cwd)?;
+    if !project.config.contains_key(&lang) {
+        bail!(
+            "[{0}] não está no {CONFIG_FILE}. Adicione antes a linguagem:\n[{0}]\nversion = \"...\"",
+            lang.name()
+        );
+    }
+    let opts = SyncOptions::default();
+    project.sync(&home, &opts)?;
+    let files: Vec<_> = adapter(lang).manifests().iter().map(|f| project.root.join(f)).collect();
+    let before: Vec<_> = files.iter().map(|f| std::fs::read_to_string(f).ok()).collect();
+    let result = project
+        .edit_manifest(&home, lang, packages, remove)
+        .and_then(|_| project.sync(&home, &opts));
+    if result.is_err() {
+        for (file, text) in files.iter().zip(&before) {
+            home::write_or_remove(file, text.as_deref())?;
+        }
+        eprintln!("Os arquivos de dependência foram restaurados como estavam.");
     }
     result
 }

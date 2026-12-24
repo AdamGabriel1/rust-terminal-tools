@@ -1,8 +1,8 @@
 //! polyenv.lock: versões exatas e os locks nativos (com hashes) em um arquivo só.
 
-use crate::config::{self, Config, Lang};
+use crate::adapter::adapter;
+use crate::config::{self, Config};
 use crate::mise::{self, Versions};
-use crate::{node, python};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ pub struct Lock {
     pub version: u32,
     pub config_hash: String,
     pub languages: Versions,
-    /// Conteúdo integral de mise.lock, uv.lock e pnpm-lock.yaml.
+    /// mise.lock, uv.lock e pnpm-lock.yaml inteiros; para Go e Rust, os hashes de go.mod, go.sum e Cargo.lock.
     pub files: BTreeMap<String, String>,
 }
 
@@ -35,8 +35,14 @@ pub fn config_hash(config: &Config) -> Result<String> {
 
 impl Lock {
     pub fn new(config: &Config, languages: Versions, files: BTreeMap<String, String>) -> Result<Lock> {
-        let lock = Lock { version: FORMAT, config_hash: config_hash(config)?, languages, files };
-        lock.check().context("as ferramentas geraram um lock que o polyenv não aceita")?;
+        let lock = Lock {
+            version: FORMAT,
+            config_hash: config_hash(config)?,
+            languages,
+            files,
+        };
+        lock.check()
+            .context("as ferramentas geraram um lock que o polyenv não aceita")?;
         Ok(lock)
     }
 
@@ -70,28 +76,54 @@ impl Lock {
     pub fn matches(&self, config: &Config) -> Result<bool> {
         Ok(self.config_hash == config_hash(config)?
             && self.languages.keys().eq(config.keys())
-            && config.iter().all(|(l, lc)| mise::satisfies(&lc.version, &self.languages[l])))
+            && config
+                .iter()
+                .all(|(l, lc)| mise::satisfies(&lc.version, &self.languages[l])))
+    }
+
+    /// Go e Rust guardam as dependências em arquivos do projeto, que podem ter mudado depois do lock.
+    pub fn matches_files(&self, root: &Path, config: &Config) -> Result<bool> {
+        for (&lang, lc) in config {
+            let a = adapter(lang);
+            let ok = match self.files.get(a.lock_name()) {
+                Some(text) => a.is_current(root, text)?,
+                None => !a.has_deps(root, lc),
+            };
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn file(&self, name: &str) -> Result<&str> {
-        self.files.get(name).map(String::as_str).with_context(|| format!("{name} não está no polyenv.lock"))
+        self.files
+            .get(name)
+            .map(String::as_str)
+            .with_context(|| format!("{name} não está no polyenv.lock"))
     }
 
     /// O lock vem do repositório, então é tão pouco confiável quanto o polyenv.toml.
     fn check(&self) -> Result<()> {
         if self.version != FORMAT {
-            bail!("formato {} do lock não é suportado por esta versão do polyenv", self.version);
+            bail!(
+                "formato {} do lock não é suportado por esta versão do polyenv",
+                self.version
+            );
         }
         if let Some(v) = self.languages.values().find(|v| !config::valid_version(v)) {
             bail!("versão inválida no lock: {v:?}");
         }
         mise::check_lock(self.file(mise::LOCK)?, &self.languages)?;
-        for (name, text) in &self.files {
-            match name.as_str() {
-                mise::LOCK => {}
-                python::LOCK if self.languages.contains_key(&Lang::Python) => python::check_lock(text)?,
-                node::LOCK if self.languages.contains_key(&Lang::Node) => node::check_lock(text)?,
-                _ => bail!("arquivo inesperado no lock: {name}"),
+        for (name, text) in self.files.iter().filter(|(n, _)| *n != mise::LOCK) {
+            match self
+                .languages
+                .keys()
+                .map(|l| adapter(*l))
+                .find(|a| a.lock_name() == name)
+            {
+                Some(a) => a.check_lock(text)?,
+                None => bail!("arquivo inesperado no lock: {name}"),
             }
         }
         Ok(())
@@ -101,6 +133,7 @@ impl Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Lang;
 
     fn sample() -> (Config, Lock) {
         let config = config::parse("[node]\nversion = \"22\"").unwrap();
@@ -123,7 +156,10 @@ mod tests {
         lock.save(d.path()).unwrap();
         assert_eq!(Lock::load(d.path()).unwrap().unwrap(), lock);
         assert!(lock.matches(&config).unwrap());
-        assert!(lock.matches(&config::parse("# oi\n[node]\nversion = '22'").unwrap()).unwrap());
+        assert!(
+            lock.matches(&config::parse("# oi\n[node]\nversion = '22'").unwrap())
+                .unwrap()
+        );
         for other in [
             "[node]\nversion = \"20\"",
             "[node]\nversion = \"22\"\ndependencies = { a = \"1\" }",

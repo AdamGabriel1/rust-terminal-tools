@@ -1,8 +1,8 @@
 //! Dependências Python via uv.
 
+use crate::adapter::{Adapter, Cx, RunEnv, is_word, url_under};
 use crate::config::LangConfig;
-use crate::home::{self, Home, ToolError};
-use crate::mise::url_under;
+use crate::home::{self, ToolError};
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,17 +12,25 @@ pub const LOCK: &str = "uv.lock";
 const INDEX: &str = "https://pypi.org/simple";
 const FILES: &str = "https://files.pythonhosted.org/";
 
-pub fn venv(dir: &Path) -> PathBuf {
+fn venv(dir: &Path) -> PathBuf {
     dir.join("python/.venv")
 }
 
+pub struct Python;
+
 /// Escreve o pyproject.toml interno. O do projeto, se existir, não é lido nem alterado.
-pub fn write_manifest(dir: &Path, lc: &LangConfig, version: &str) -> Result<()> {
+fn write_manifest(dir: &Path, lc: &LangConfig, version: &str) -> Result<()> {
     let minor = version.splitn(3, '.').take(2).collect::<Vec<_>>().join(".");
     let deps: Vec<toml::Value> = lc
         .dependencies
         .iter()
-        .map(|(n, s)| if s == "*" { n.clone().into() } else { format!("{n}{s}").into() })
+        .map(|(n, s)| {
+            if s == "*" {
+                n.clone().into()
+            } else {
+                format!("{n}{s}").into()
+            }
+        })
         .collect();
     let project = toml::Table::from_iter([
         ("name".to_string(), "polyenv-env".into()),
@@ -36,33 +44,96 @@ pub fn write_manifest(dir: &Path, lc: &LangConfig, version: &str) -> Result<()> 
     Ok(())
 }
 
-fn uv(home: &Home, dir: &Path, sub: &str, lc: &LangConfig, version: &str, offline: bool) -> Command {
-    let mut c = home.uv(&dir.join("python"), offline);
-    c.arg(sub).arg("--python").arg(home.tool_dir("python", version).join("bin/python3"));
+fn uv(cx: &Cx, sub: &str) -> Command {
+    let mut c = cx.home.uv(&cx.dir.join("python"), cx.offline);
+    c.arg(sub)
+        .arg("--python")
+        .arg(cx.home.tool_dir("python", cx.version).join("bin/python3"));
     // Compilar um pacote executa código dele. No uv, --no-binary-package abre exceção ao --no-build.
     c.arg("--no-build");
-    for p in &lc.allow_scripts {
+    for p in &cx.lc.allow_scripts {
         c.args(["--no-binary-package", p]);
     }
     c
 }
 
-pub fn lock(home: &Home, dir: &Path, lc: &LangConfig, version: &str, offline: bool) -> Result<String> {
-    home::run(&mut uv(home, dir, "lock", lc, version, offline)).map_err(explain)?;
-    Ok(fs::read_to_string(dir.join("python").join(LOCK))?)
-}
-
-pub fn install(home: &Home, dir: &Path, lc: &LangConfig, version: &str, offline: bool) -> Result<()> {
-    // Um .venv feito com outra versão apontaria para um Python que o gc pode remover.
-    let base = home.tool_dir("python", version);
-    if venv(dir).exists() && !fs::canonicalize(venv(dir).join("bin/python")).is_ok_and(|p| p.starts_with(&base)) {
-        fs::remove_dir_all(venv(dir))?;
+impl Adapter for Python {
+    fn official_source(&self) -> Option<&'static str> {
+        Some("https://github.com/astral-sh/python-build-standalone/releases/download/")
     }
-    home::run(uv(home, dir, "sync", lc, version, offline).arg("--locked")).map_err(explain)
+
+    fn lock_name(&self) -> &'static str {
+        LOCK
+    }
+
+    /// Só versões do PyPI: URL, git e caminho local ficam de fora de propósito.
+    fn check_dep(&self, name: &str, spec: &str) -> Result<()> {
+        let name_ok = match name.split_once('[') {
+            Some((base, extras)) => {
+                is_word(base, "._-")
+                    && extras
+                        .strip_suffix(']')
+                        .is_some_and(|e| e.split(',').all(|x| is_word(x.trim(), "._-")))
+            }
+            None => is_word(name, "._-"),
+        };
+        if !name_ok {
+            bail!("nome de pacote inválido: {name:?}. Use o nome como aparece no PyPI.");
+        }
+        if spec != "*" && (!spec.starts_with(['<', '>', '=', '!', '~', ';']) || spec.chars().any(char::is_control)) {
+            bail!(
+                "versão {spec:?} não aceita para {name}. Use uma faixa como \">=2.32\" ou \"*\" \
+                 (URL, git e caminho local não são suportados)."
+            );
+        }
+        Ok(())
+    }
+
+    fn split<'a>(&self, arg: &'a str) -> (&'a str, &'a str) {
+        arg.split_at(arg.find(['<', '>', '=', '!', '~', ';', '@', '(']).unwrap_or(arg.len()))
+    }
+
+    fn lock(&self, cx: &Cx, previous: Option<&str>) -> Result<String> {
+        write_manifest(cx.dir, cx.lc, cx.version)?;
+        let path = cx.dir.join("python").join(LOCK);
+        home::write_or_remove(&path, previous)?;
+        home::run(&mut uv(cx, "lock")).map_err(explain)?;
+        Ok(fs::read_to_string(path)?)
+    }
+
+    fn check_lock(&self, text: &str) -> Result<()> {
+        let doc: toml::Table = toml::from_str(text).context("uv.lock embutido não é TOML válido")?;
+        walk(&doc)
+    }
+
+    fn install(&self, cx: &Cx, lock: &str) -> Result<()> {
+        write_manifest(cx.dir, cx.lc, cx.version)?;
+        fs::write(cx.dir.join("python").join(LOCK), lock)?;
+        // Um .venv feito com outra versão apontaria para um Python que o gc pode remover.
+        let (venv, base) = (venv(cx.dir), cx.home.tool_dir("python", cx.version));
+        if venv.exists() && !fs::canonicalize(venv.join("bin/python")).is_ok_and(|p| p.starts_with(&base)) {
+            fs::remove_dir_all(&venv)?;
+        }
+        home::run(uv(cx, "sync").arg("--locked")).map_err(explain)
+    }
+
+    fn installed(&self, cx: &Cx) -> bool {
+        venv(cx.dir).join("bin/python").exists()
+    }
+
+    fn run_env(&self, cx: &Cx) -> Result<RunEnv> {
+        let venv = venv(cx.dir);
+        Ok(RunEnv {
+            paths: vec![venv.join("bin")],
+            vars: vec![("VIRTUAL_ENV", venv.into())],
+        })
+    }
 }
 
 fn explain(e: anyhow::Error) -> anyhow::Error {
-    if e.downcast_ref::<ToolError>().is_some_and(|t| t.stderr.contains("--no-build")) {
+    if e.downcast_ref::<ToolError>()
+        .is_some_and(|t| t.stderr.contains("--no-build"))
+    {
         return anyhow!(
             "um pacote Python só existe como código-fonte, e compilá-lo executa código do autor. \
              Se confia nele, inclua o nome em allow_scripts na seção [python] do polyenv.toml \
@@ -73,11 +144,6 @@ fn explain(e: anyhow::Error) -> anyhow::Error {
 }
 
 /// Recusa pacotes fora do PyPI ou sem hash.
-pub fn check_lock(text: &str) -> Result<()> {
-    let doc: toml::Table = toml::from_str(text).context("uv.lock embutido não é TOML válido")?;
-    walk(&doc)
-}
-
 fn walk(table: &toml::Table) -> Result<()> {
     for (key, value) in table {
         match (key.as_str(), value) {
@@ -110,8 +176,14 @@ fn walk(table: &toml::Table) -> Result<()> {
 /// Nomes dos pacotes do lock, usados pelo gc.
 pub fn packages(text: &str) -> Vec<String> {
     let doc: toml::Table = toml::from_str(text).unwrap_or_default();
-    let list = doc.get("package").and_then(|p| p.as_array()).cloned().unwrap_or_default();
-    list.iter().filter_map(|p| Some(p.get("name")?.as_str()?.to_string())).collect()
+    let list = doc
+        .get("package")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    list.iter()
+        .filter_map(|p| Some(p.get("name")?.as_str()?.to_string()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -132,7 +204,7 @@ source = { virtual = "." }
 
     #[test]
     fn lock_do_uv_so_aceita_pypi_com_hash() {
-        check_lock(OK).unwrap();
+        Python.check_lock(OK).unwrap();
         for (from, to) in [
             ("https://files.pythonhosted.org/", "https://mal.example/"),
             ("https://pypi.org/simple", "https://mal.example/simple"),
@@ -142,15 +214,22 @@ source = { virtual = "." }
             ("url = \"https://files.pythonhosted.org/packages/a/", "path = \"/tmp/"),
         ] {
             assert!(OK.contains(from));
-            assert!(check_lock(&OK.replace(from, to)).is_err(), "deveria recusar {to}");
+            assert!(
+                Python.check_lock(&OK.replace(from, to)).is_err(),
+                "deveria recusar {to}"
+            );
         }
     }
 
     #[test]
     fn manifesto_nao_permite_injecao() {
         let d = tempfile::tempdir().unwrap();
-        let mut lc = LangConfig { version: "3.12".into(), ..Default::default() };
-        lc.dependencies.insert("x".into(), ">=1; python_version<'3.13'\"]".into());
+        let mut lc = LangConfig {
+            version: "3.12".into(),
+            ..Default::default()
+        };
+        lc.dependencies
+            .insert("x".into(), ">=1; python_version<'3.13'\"]".into());
         lc.dependencies.insert("y".into(), "*".into());
         write_manifest(d.path(), &lc, "3.12.11").unwrap();
         let t: toml::Table =

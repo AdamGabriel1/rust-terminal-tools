@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Linguagens, versões e dependências por projeto, orquestrando mise, uv e pnpm"
-license = "MIT"
+publish = false
 
 [dependencies]
 anyhow = "1"

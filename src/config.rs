@@ -1,5 +1,6 @@
 //! Leitura, validação e edição do polyenv.toml. O arquivo pode vir de terceiros: nada aqui é confiável.
 
+use crate::adapter::adapter;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,15 +15,19 @@ pub const CONFIG_FILE: &str = "polyenv.toml";
 pub enum Lang {
     Python,
     Node,
+    Go,
+    Rust,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 2] = [Lang::Python, Lang::Node];
+    pub const ALL: [Lang; 4] = [Lang::Python, Lang::Node, Lang::Go, Lang::Rust];
 
     pub fn name(self) -> &'static str {
         match self {
             Lang::Python => "python",
             Lang::Node => "node",
+            Lang::Go => "go",
+            Lang::Rust => "rust",
         }
     }
 
@@ -78,83 +83,44 @@ pub fn parse(text: &str) -> Result<Config> {
 
 fn validate(lang: Lang, lc: &LangConfig) -> Result<()> {
     if !valid_version(&lc.version) {
-        bail!("versão {:?} não aceita. Use só números, como \"3.13\" ou \"22.20.0\".", lc.version);
+        bail!(
+            "versão {:?} não aceita. Use só números, como \"3.13\" ou \"22.20.0\".",
+            lc.version
+        );
+    }
+    let rules = adapter(lang);
+    if let [first, ..] = rules.manifests() {
+        if !lc.dependencies.is_empty() || !lc.allow_scripts.is_empty() {
+            bail!(
+                "as dependências de {} ficam no {first} do projeto; deixe só `version` aqui.",
+                lang.name()
+            );
+        }
+        return Ok(());
     }
     for (name, spec) in &lc.dependencies {
-        validate_dep(lang, name, spec)?;
+        rules.check_dep(name, spec)?;
     }
     for name in &lc.allow_scripts {
-        validate_name(lang, name)?;
+        rules.check_dep(name, "*")?;
     }
     Ok(())
 }
 
 pub fn valid_version(v: &str) -> bool {
     let parts: Vec<_> = v.split('.').collect();
-    parts.len() <= 3 && parts.iter().all(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+    parts.len() <= 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn validate_name(lang: Lang, name: &str) -> Result<()> {
-    let word = |s: &str, extra: &str| {
-        s.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
-    };
-    let ok = match lang {
-        Lang::Python => match name.split_once('[') {
-            Some((base, extras)) => {
-                word(base, "._-") && extras.strip_suffix(']').is_some_and(|e| e.split(',').all(|x| word(x.trim(), "._-")))
-            }
-            None => word(name, "._-"),
-        },
-        Lang::Node => match name.strip_prefix('@') {
-            Some(scoped) => scoped.split_once('/').is_some_and(|(s, n)| word(s, "._-~") && word(n, "._-~")),
-            None => word(name, "._-~"),
-        },
-    };
-    if !ok {
-        bail!("nome de pacote inválido: {name:?}. Use o nome como aparece no registro oficial.");
-    }
-    Ok(())
-}
-
-/// Só versões do registro oficial: URL, git e caminho local ficam de fora de propósito.
-pub fn validate_dep(lang: Lang, name: &str, spec: &str) -> Result<()> {
-    validate_name(lang, name)?;
-    let ok = spec == "*"
-        || !spec.chars().any(char::is_control)
-            && match lang {
-                Lang::Python => spec.starts_with(['<', '>', '=', '!', '~']),
-                Lang::Node => {
-                    !spec.trim().is_empty()
-                        && spec.chars().all(|c| c.is_ascii_alphanumeric() || " .^~<>=|*+-".contains(c))
-                }
-            };
-    if !ok {
-        let example = if lang == Lang::Python { ">=2.32" } else { "^1.3.0" };
-        bail!(
-            "versão {spec:?} não aceita para {name}. Use uma faixa como \"{example}\" ou \"*\" \
-             (URL, git e caminho local não são suportados)."
-        );
-    }
-    Ok(())
-}
-
-/// Separa o argumento de `add`: "requests>=2.32" (Python) ou "left-pad@^1.3.0" (Node).
+/// Separa e valida o argumento de `add`: "requests>=2.32", "left-pad@^1.3.0".
 pub fn split_requirement(lang: Lang, arg: &str) -> Result<(String, String)> {
-    let arg = arg.trim();
-    let (name, spec) = match lang {
-        Lang::Python => {
-            let at = arg.find(['<', '>', '=', '!', '~', ';', '@', '(']).unwrap_or(arg.len());
-            arg.split_at(at)
-        }
-        Lang::Node => match arg.char_indices().skip(1).find(|(_, c)| *c == '@') {
-            Some((i, _)) => (&arg[..i], &arg[i + 1..]),
-            None => (arg, ""),
-        },
-    };
-    let spec = if spec.trim().is_empty() { "*" } else { spec.trim() };
-    validate_dep(lang, name.trim(), spec)?;
-    Ok((name.trim().to_string(), spec.to_string()))
+    let (name, spec) = adapter(lang).split(arg.trim());
+    let (name, spec) = (name.trim(), if spec.trim().is_empty() { "*" } else { spec.trim() });
+    adapter(lang).check_dep(name, spec)?;
+    Ok((name.to_string(), spec.to_string()))
 }
 
 /// Devolve o texto com os pacotes incluídos, preservando comentários e ordem do original.
@@ -191,9 +157,15 @@ pub fn with_removed(text: &str, lang: Lang, names: &[String]) -> Result<String> 
     let mut doc: toml_edit::DocumentMut = text.parse()?;
     let table = lang_table(&mut doc, lang)?;
     for name in names {
-        let removed = table.get_mut("dependencies").and_then(|d| d.as_table_like_mut()).and_then(|d| d.remove(name));
+        let removed = table
+            .get_mut("dependencies")
+            .and_then(|d| d.as_table_like_mut())
+            .and_then(|d| d.remove(name));
         if removed.is_none() {
-            bail!("{name} não está em [{}.dependencies]. Confira o nome no {CONFIG_FILE}.", lang.name());
+            bail!(
+                "{name} não está em [{}.dependencies]. Confira o nome no {CONFIG_FILE}.",
+                lang.name()
+            );
         }
         if let Some(allowed) = table.get_mut("allow_scripts").and_then(|a| a.as_array_mut()) {
             let base = base_name(name);
@@ -227,9 +199,16 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
         f.sync_all()?;
         fs::rename(&tmp, path)
     };
-    write().inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    }).with_context(|| format!("não consegui gravar {}. Verifique permissão e espaço em disco", path.display()))
+    write()
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+        .with_context(|| {
+            format!(
+                "não consegui gravar {}. Verifique permissão e espaço em disco",
+                path.display()
+            )
+        })
 }
 
 #[cfg(test)]
@@ -265,6 +244,7 @@ mod tests {
             "[python]\nversion = \"3.12\"\ndependencies = { \"x @ https://m/x.whl\" = \"*\" }",
             "[python]\nversion = \"3.12\"\ndependencies = { x = \">=1\\ny\" }",
             "[python]\nversion = \"3.12\"\nallow_scripts = [\"--all\"]",
+            "[go]\nversion = \"1.27\"\ndependencies = { x = \"1\" }",
         ] {
             assert!(parse(bad).is_err(), "deveria recusar: {bad}");
         }
@@ -275,12 +255,22 @@ mod tests {
         let s = |l, a| split_requirement(l, a).unwrap();
         let p = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(s(Lang::Python, "requests"), p("requests", "*"));
-        assert_eq!(s(Lang::Python, "uvicorn[standard]>=0.3,<1"), p("uvicorn[standard]", ">=0.3,<1"));
+        assert_eq!(
+            s(Lang::Python, "uvicorn[standard]>=0.3,<1"),
+            p("uvicorn[standard]", ">=0.3,<1")
+        );
         assert_eq!(s(Lang::Node, "@types/node@^22"), p("@types/node", "^22"));
         assert_eq!(s(Lang::Node, "@types/node"), p("@types/node", "*"));
         assert!(split_requirement(Lang::Python, "x @ https://m/x.whl").is_err());
         assert!(split_requirement(Lang::Node, "x@file:../x").is_err());
         assert!(split_requirement(Lang::Node, "").is_err());
+        assert_eq!(
+            s(Lang::Go, "github.com/google/uuid@v1.6.0"),
+            p("github.com/google/uuid", "v1.6.0")
+        );
+        assert_eq!(s(Lang::Rust, "serde@^1.0"), p("serde", "^1.0"));
+        assert!(split_requirement(Lang::Go, "-exec=x").is_err());
+        assert!(split_requirement(Lang::Rust, "--git=https://m/x").is_err());
     }
 
     #[test]

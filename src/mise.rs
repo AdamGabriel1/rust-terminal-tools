@@ -1,5 +1,6 @@
 //! Versões das linguagens via mise.
 
+use crate::adapter::{adapter, url_under};
 use crate::config::{Config, Lang};
 use crate::home::{self, Home};
 use anyhow::{Context, Result, bail};
@@ -27,17 +28,37 @@ pub fn resolve(home: &Home, dir: &Path, config: &Config, locked: &Versions, offl
         let v = home::capture(home.mise(dir, offline).args(["latest", &arg]))
             .with_context(|| format!("não consegui descobrir a versão exata de {arg}"))?;
         if !crate::config::valid_version(&v) || !satisfies(&lc.version, &v) {
-            bail!("não existe {} na versão {}. Confira o número no polyenv.toml.", lang.name(), lc.version);
+            bail!(
+                "não existe {} na versão {}. Confira o número no polyenv.toml.",
+                lang.name(),
+                lc.version
+            );
         }
         out.insert(lang, v);
     }
     Ok(out)
 }
 
+/// Sem isto o rustup instala também a documentação (mais de 700 MB).
+fn rust_options() -> toml::Table {
+    toml::Table::from_iter([
+        ("profile".to_string(), "minimal".into()),
+        ("components".to_string(), "clippy,rustfmt".into()),
+    ])
+}
+
 pub fn write_config(dir: &Path, versions: &Versions) -> Result<()> {
     let mut tools = toml::Table::new();
     for (lang, v) in versions {
-        tools.insert(lang.name().into(), v.clone().into());
+        let value = match lang {
+            Lang::Rust => rust_options()
+                .into_iter()
+                .chain([("version".to_string(), v.clone().into())])
+                .collect::<toml::Table>()
+                .into(),
+            _ => v.clone().into(),
+        };
+        tools.insert(lang.name().into(), value);
     }
     let doc = toml::Table::from_iter([("tools".to_string(), tools.into())]);
     fs::write(dir.join("mise.toml"), toml::to_string(&doc)?)?;
@@ -55,47 +76,61 @@ pub fn install(home: &Home, dir: &Path, offline: bool) -> Result<()> {
         .context("não consegui instalar as versões das linguagens")
 }
 
-fn official_prefix(lang: Lang) -> &'static str {
-    match lang {
-        Lang::Python => "https://github.com/astral-sh/python-build-standalone/releases/download/",
-        Lang::Node => "https://nodejs.org/dist/",
-    }
-}
-
-/// URL dentro do prefixo de verdade: "..", "%2e" e afins poderiam sair dele depois de normalizados.
-pub fn url_under(url: &str, prefix: &str) -> bool {
-    url.strip_prefix(prefix).is_some_and(|rest| {
-        !rest.contains("..") && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+~".contains(&b))
-    })
-}
-
 /// O interpretador baixado é executado já no sync; um lock adulterado não pode escolher de onde ele vem.
 pub fn check_lock(text: &str, versions: &Versions) -> Result<()> {
     let doc: toml::Table = toml::from_str(text).context("mise.lock embutido não é TOML válido")?;
-    if let Some(k) = doc.keys().find(|k| !["lockfile_version", "tools"].contains(&k.as_str())) {
+    if let Some(k) = doc
+        .keys()
+        .find(|k| !["lockfile_version", "tools"].contains(&k.as_str()))
+    {
         bail!("campo inesperado no mise.lock: {k}");
     }
-    let tools = doc.get("tools").and_then(|t| t.as_table()).context("mise.lock sem [tools]")?;
+    let tools = doc
+        .get("tools")
+        .and_then(|t| t.as_table())
+        .context("mise.lock sem [tools]")?;
     if tools.len() != versions.len() {
         bail!("mise.lock e polyenv.toml têm linguagens diferentes");
     }
     let field = |t: &toml::Table, k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
     for (&lang, version) in versions {
         let name = lang.name();
-        let entries = tools.get(name).and_then(|t| t.as_array()).map(Vec::as_slice).unwrap_or_default();
-        let [toml::Value::Table(entry)] = entries else { bail!("mise.lock deve ter uma única entrada para {name}") };
+        let entries = tools
+            .get(name)
+            .and_then(|t| t.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let [toml::Value::Table(entry)] = entries else {
+            bail!("mise.lock deve ter uma única entrada para {name}")
+        };
         if field(entry, "version") != *version || field(entry, "backend") != format!("core:{name}") {
             bail!("versão ou origem de {name} no mise.lock não confere");
         }
+        let source = adapter(lang).official_source();
+        let expected = if source.is_some() {
+            "platforms.linux-x64"
+        } else {
+            "options"
+        };
         if let Some(k) = entry
             .keys()
-            .find(|k| !["version", "backend", "specifiers", "platforms.linux-x64"].contains(&k.as_str()))
+            .find(|k| !["version", "backend", "specifiers", expected].contains(&k.as_str()))
         {
             bail!("campo inesperado em {name} no mise.lock: {k}");
         }
-        let platform = entry.get("platforms.linux-x64").and_then(|p| p.as_table()).cloned().unwrap_or_default();
+        let Some(source) = source else {
+            if entry.get("options").and_then(|o| o.as_table()) != Some(&rust_options()) {
+                bail!("opções inesperadas em {name} no mise.lock");
+            }
+            continue;
+        };
+        let platform = entry
+            .get("platforms.linux-x64")
+            .and_then(|p| p.as_table())
+            .cloned()
+            .unwrap_or_default();
         let url = field(&platform, "url");
-        if !url_under(&url, official_prefix(lang)) {
+        if !url_under(&url, source) {
             bail!("{name} viria de um endereço não oficial: {url:?}");
         }
         if !field(&platform, "checksum").starts_with("sha256:") {
@@ -142,7 +177,10 @@ url = "https://nodejs.org/dist/v22.20.0/node-v22.20.0-linux-x64.tar.gz"
             ("\"platforms.linux-x64\"", "platforms.linux-x64"),
         ] {
             assert!(LOCK_OK.contains(from));
-            assert!(check_lock(&LOCK_OK.replace(from, to), &v).is_err(), "deveria recusar {to}");
+            assert!(
+                check_lock(&LOCK_OK.replace(from, to), &v).is_err(),
+                "deveria recusar {to}"
+            );
         }
         assert!(check_lock(LOCK_OK, &Versions::from([(Lang::Python, "3.12.1".into())])).is_err());
     }

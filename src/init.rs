@@ -1,5 +1,6 @@
-//! `polyenv init`: monta o polyenv.toml a partir de package.json e pyproject.toml.
+//! `polyenv init`: monta o polyenv.toml a partir dos manifestos do projeto.
 
+use crate::adapter::adapter;
 use crate::config::{self, CONFIG_FILE, Config, Lang, LangConfig};
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -8,15 +9,29 @@ use std::path::Path;
 /// Versões usadas quando o projeto não diz qual quer.
 const DEFAULT_PYTHON: &str = "3.13";
 const DEFAULT_NODE: &str = "24";
+const DEFAULT_RUST: &str = "1.100";
+
+/// Arquivo do projeto que indica cada linguagem.
+pub fn manifest(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Python => "pyproject.toml",
+        Lang::Node => "package.json",
+        Lang::Go => "go.mod",
+        Lang::Rust => "Cargo.toml",
+    }
+}
 
 pub fn run(root: &Path) -> Result<()> {
     let path = root.join(CONFIG_FILE);
     if path.symlink_metadata().is_ok() {
-        bail!("{CONFIG_FILE} já existe em {}. Edite o arquivo ou apague-o antes de rodar init.", root.display());
+        bail!(
+            "{CONFIG_FILE} já existe em {}. Edite o arquivo ou apague-o antes de rodar init.",
+            root.display()
+        );
     }
     let (config, warnings) = detect(root)?;
     let text = if config.is_empty() {
-        println!("Nenhum package.json ou pyproject.toml encontrado: criei um exemplo comentado.");
+        println!("Nenhum pyproject.toml, package.json, go.mod ou Cargo.toml encontrado: criei um exemplo comentado.");
         format!(
             "# Descomente as linguagens do projeto e rode `polyenv sync`.\n\
              # [python]\n# version = \"{DEFAULT_PYTHON}\"\n# [python.dependencies]\n# requests = \">=2.32\"\n\n\
@@ -28,7 +43,12 @@ pub fn run(root: &Path) -> Result<()> {
     config::write_atomic(&path, &text)?;
     println!("Criado {}", path.display());
     for (lang, lc) in &config {
-        println!("  {} {}: {} dependência(s)", lang.name(), lc.version, lc.dependencies.len());
+        println!(
+            "  {} {}: {} dependência(s)",
+            lang.name(),
+            lc.version,
+            lc.dependencies.len()
+        );
     }
     for w in warnings {
         eprintln!("aviso: {w}");
@@ -49,6 +69,35 @@ pub fn detect(root: &Path) -> Result<(Config, Vec<String>)> {
         let doc: serde_json::Value =
             serde_json::from_str(&text).context("package.json inválido. Corrija-o antes do init")?;
         config.insert(Lang::Node, from_package_json(&doc, &mut warnings));
+    }
+    if let Some(text) = read_opt(&root.join("go.mod"))? {
+        let line = text.lines().find_map(|l| l.trim().strip_prefix("go "));
+        let version = line
+            .and_then(first_version)
+            .context("go.mod sem a linha `go <versão>`. Inclua-a antes do init")?;
+        config.insert(
+            Lang::Go,
+            LangConfig {
+                version,
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(text) = read_opt(&root.join("Cargo.toml"))? {
+        let doc: toml::Table = toml::from_str(&text).context("Cargo.toml inválido. Corrija-o antes do init")?;
+        let version = doc
+            .get("package")
+            .and_then(|p| p.get("rust-version"))
+            .and_then(|v| v.as_str())
+            .and_then(first_version);
+        let version = version.unwrap_or_else(|| DEFAULT_RUST.into());
+        config.insert(
+            Lang::Rust,
+            LangConfig {
+                version,
+                ..Default::default()
+            },
+        );
     }
     Ok((config, warnings))
 }
@@ -80,7 +129,10 @@ fn from_pyproject(doc: &toml::Table, warnings: &mut Vec<String>) -> LangConfig {
             Err(e) => warnings.push(format!("dependência Python não importada ({text}): {e}")),
         }
     }
-    let poetry = doc.get("tool").and_then(|t| t.get("poetry")).and_then(|p| p.get("dependencies"));
+    let poetry = doc
+        .get("tool")
+        .and_then(|t| t.get("poetry"))
+        .and_then(|p| p.get("dependencies"));
     if poetry.is_some() {
         warnings.push("[tool.poetry.dependencies] não é importado. Copie as dependências à mão.".into());
     }
@@ -92,13 +144,16 @@ fn from_pyproject(doc: &toml::Table, warnings: &mut Vec<String>) -> LangConfig {
 
 fn from_package_json(doc: &serde_json::Value, warnings: &mut Vec<String>) -> LangConfig {
     let mut lc = LangConfig {
-        version: doc["engines"]["node"].as_str().and_then(first_version).unwrap_or_else(|| DEFAULT_NODE.into()),
+        version: doc["engines"]["node"]
+            .as_str()
+            .and_then(first_version)
+            .unwrap_or_else(|| DEFAULT_NODE.into()),
         ..Default::default()
     };
     for key in ["devDependencies", "dependencies"] {
         for (name, spec) in doc[key].as_object().into_iter().flatten() {
             let spec = spec.as_str().unwrap_or_default();
-            match config::validate_dep(Lang::Node, name, spec) {
+            match adapter(Lang::Node).check_dep(name, spec) {
                 Ok(()) => {
                     lc.dependencies.insert(name.clone(), spec.to_string());
                 }
@@ -115,7 +170,10 @@ fn from_package_json(doc: &serde_json::Value, warnings: &mut Vec<String>) -> Lan
 /// Primeiro número de uma faixa: ">=3.11,<4" vira "3.11".
 fn first_version(range: &str) -> Option<String> {
     let start = range.find(|c: char| c.is_ascii_digit())?;
-    let v: String = range[start..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let v: String = range[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
     let v = v.trim_end_matches('.').to_string();
     config::valid_version(&v).then_some(v)
 }
@@ -144,6 +202,17 @@ mod tests {
         assert_eq!(c[&Lang::Node].version, "20.1.0");
         assert_eq!(c[&Lang::Node].dependencies.keys().collect::<Vec<_>>(), ["a", "c"]);
         assert_eq!(w.len(), 2, "{w:?}");
+        fs::write(d.path().join("go.mod"), "module x\n\ngo 1.24.5\n").unwrap();
+        fs::write(
+            d.path().join("Cargo.toml"),
+            "[package]\nname='x'\nrust-version='1.90'\n",
+        )
+        .unwrap();
+        let (c, _) = detect(d.path()).unwrap();
+        assert_eq!(
+            (c[&Lang::Go].version.as_str(), c[&Lang::Rust].version.as_str()),
+            ("1.24.5", "1.90")
+        );
         // O que o init gera precisa ser aceito pela própria validação.
         assert_eq!(config::parse(&toml::to_string(&c).unwrap()).unwrap(), c);
     }
