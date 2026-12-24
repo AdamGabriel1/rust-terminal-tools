@@ -53,6 +53,11 @@ pub fn lock(home: &Home, dir: &Path, lc: &LangConfig, version: &str, offline: bo
 }
 
 pub fn install(home: &Home, dir: &Path, lc: &LangConfig, version: &str, offline: bool) -> Result<()> {
+    // Um .venv feito com outra versão apontaria para um Python que o gc pode remover.
+    let base = home.tool_dir("python", version);
+    if venv(dir).exists() && !fs::canonicalize(venv(dir).join("bin/python")).is_ok_and(|p| p.starts_with(&base)) {
+        fs::remove_dir_all(venv(dir))?;
+    }
     home::run(uv(home, dir, "sync", lc, version, offline).arg("--locked")).map_err(explain)
 }
 

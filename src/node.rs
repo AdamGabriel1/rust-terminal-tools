@@ -29,7 +29,6 @@ pub fn write_manifest(home: &Home, dir: &Path, lc: &LangConfig) -> Result<()> {
         "packages": ["."],
         "storeDir": home.pnpm_store(),
         "cacheDir": home.dir.join("pnpm-cache"),
-        "stateDir": home.dir.join("pnpm-state"),
         "allowBuilds": allow,
         // Script não liberado vira aviso nosso, em vez de derrubar a instalação.
         "strictDepBuilds": false,
@@ -42,7 +41,8 @@ fn pnpm(home: &Home, dir: &Path, version: &str, offline: bool) -> Result<Command
     let mut c = home::clean_command(home::PNPM.name);
     // Scripts liberados precisam rodar com o Node do projeto.
     let bin = home.tool_dir("node", version).join("bin");
-    c.current_dir(dir.join("node")).env("PATH", home::path_with([bin])?).arg("install");
+    c.current_dir(dir.join("node")).env("PATH", home::path_with([bin])?);
+    c.arg("install").arg("--state-dir").arg(home.dir.join("pnpm-state"));
     if offline {
         c.arg("--offline");
     }

@@ -73,10 +73,8 @@ impl Home {
             .env("MISE_YES", "1")
             .env("MISE_LOCKFILE", "1")
             .env("MISE_PYTHON_COMPILE", "0")
-            .env("MISE_NODE_COMPILE", "0")
             // Sem isto, ~/.default-*-packages do usuário seria instalado dentro da versão compartilhada.
-            .env("MISE_PYTHON_DEFAULT_PACKAGES_FILE", "/dev/null")
-            .env("MISE_NODE_DEFAULT_PACKAGES_FILE", "/dev/null");
+            .env("HOME", self.dir.join("mise-config"));
         if offline {
             c.env("MISE_OFFLINE", "1");
         }

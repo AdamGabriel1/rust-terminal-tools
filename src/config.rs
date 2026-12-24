@@ -176,7 +176,7 @@ pub fn with_added(text: &str, lang: Lang, deps: &[(String, String)], allow_scrip
             .as_array_mut()
             .context("`allow_scripts` deve ser uma lista")?;
         for (name, _) in deps {
-            let base = name.split('[').next().unwrap_or(name);
+            let base = base_name(name);
             if !allowed.iter().any(|v| v.as_str() == Some(base)) {
                 allowed.push(base);
             }
@@ -196,11 +196,16 @@ pub fn with_removed(text: &str, lang: Lang, names: &[String]) -> Result<String> 
             bail!("{name} não está em [{}.dependencies]. Confira o nome no {CONFIG_FILE}.", lang.name());
         }
         if let Some(allowed) = table.get_mut("allow_scripts").and_then(|a| a.as_array_mut()) {
-            let base = name.split('[').next().unwrap_or(name);
+            let base = base_name(name);
             allowed.retain(|v| v.as_str() != Some(base));
         }
     }
     Ok(doc.to_string())
+}
+
+/// Nome sem extras: "uvicorn[standard]" vira "uvicorn".
+pub fn base_name(name: &str) -> &str {
+    name.split('[').next().unwrap_or(name)
 }
 
 fn lang_table(doc: &mut toml_edit::DocumentMut, lang: Lang) -> Result<&mut dyn toml_edit::TableLike> {
