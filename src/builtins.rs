@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::err;
 use crate::shell::{Flow, Shell, Unwind, Var, is_name};
 
-type Builtin = fn(&mut Shell, &[String]) -> Flow;
+pub type Builtin = fn(&mut Shell, &[String]) -> Flow;
 
 pub const BUILTINS: &[(&str, Builtin)] =
     &[("cd", cd), ("exit", exit), ("export", export), ("pwd", pwd), ("unset", unset)];

@@ -7,6 +7,8 @@ pub enum Part {
     Lit(String),
     /// Texto entre aspas ou escapado: sempre literal.
     Quoted(String),
+    /// `$nome`. Entre aspas duplas, o valor não é separado em campos.
+    Var { name: String, quoted: bool },
 }
 
 pub type Word = Vec<Part>;
@@ -205,6 +207,7 @@ impl Lexer<'_> {
                     self.bump();
                     self.double_quoted(&mut w, start)?;
                 }
+                '$' | '`' => self.dollar(&mut w, false)?,
                 '\\' => {
                     self.bump();
                     match self.bump() {
@@ -229,6 +232,10 @@ impl Lexer<'_> {
         // Garante que "" gere um argumento vazio.
         push_quoted(w, "");
         loop {
+            if matches!(self.peek(), Some('$' | '`')) {
+                self.dollar(w, true)?;
+                continue;
+            }
             match self.bump() {
                 None => return incomplete(start, "aspas duplas sem fechamento"),
                 Some('"') => return Ok(()),
@@ -246,6 +253,43 @@ impl Lexer<'_> {
                 Some(c) => push_quoted(w, c.encode_utf8(&mut [0; 4])),
             }
         }
+    }
+
+    /// `$nome`, `${nome}`, `$?` etc. Um `$` solto é literal.
+    fn dollar(&mut self, w: &mut Word, quoted: bool) -> Result<(), ParseError> {
+        let start = self.pos;
+        if self.bump() == Some('`') || self.peek() == Some('(') {
+            return error(start, "substituição de comando e aritmética `$( )` não são suportadas");
+        }
+        let braced = self.eat("{");
+        let len = match self.peek() {
+            Some(c) if c == '_' || c.is_ascii_alphabetic() => {
+                self.rest().chars().take_while(|&c| c == '_' || c.is_ascii_alphanumeric()).count()
+            }
+            // `$12` é `$1` seguido de 2; `${12}` é o parâmetro 12.
+            Some('0'..='9') if braced => self.rest().chars().take_while(char::is_ascii_digit).count(),
+            Some('0'..='9' | '?' | '$' | '!' | '#' | '@' | '*') => 1,
+            None if braced => return incomplete(start, "`${` sem fechamento"),
+            _ if braced => return error(start, "nome inválido em `${ }`"),
+            _ if quoted => {
+                push_quoted(w, "$");
+                return Ok(());
+            }
+            _ => {
+                push_lit(w, '$');
+                return Ok(());
+            }
+        };
+        let name = self.src[self.pos..self.pos + len].to_string();
+        self.pos += len;
+        if braced && !self.eat("}") {
+            return match self.peek() {
+                None => incomplete(start, "`${` sem fechamento"),
+                Some(_) => error(start, "só `${nome}` é suportado, sem operadores como `:-`"),
+            };
+        }
+        w.push(Part::Var { name, quoted });
+        Ok(())
     }
 }
 
@@ -317,6 +361,18 @@ mod tests {
                 Tok::AndIf,
             ]
         );
+    }
+
+    #[test]
+    fn variaveis() {
+        let v = |n: &str, quoted| Part::Var { name: n.into(), quoted };
+        assert_eq!(words("a$B-c"), [vec![lit("a"), v("B", false), lit("-c")]]);
+        assert_eq!(words("\"x${B}y$?\""), [vec![quo("x"), v("B", true), quo("y"), v("?", true)]]);
+        assert_eq!(words("$12 ${12}"), [vec![v("1", false), lit("2")], vec![v("12", false)]]);
+        assert_eq!(words("$ '$B' \\$B \"$\""), [vec![lit("$")], vec![quo("$B")], vec![quo("$"), lit("B")], vec![quo("$")]]);
+        for s in ["$(ls)", "`ls`", "${A:-b}", "${}", "\"$(ls)\""] {
+            assert!(!tokenize(s).unwrap_err().incomplete, "{s}");
+        }
     }
 
     #[test]

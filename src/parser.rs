@@ -1,6 +1,7 @@
 //! Tokens → AST, por descida recursiva.
 
 use crate::lexer::{ParseError, Part, RedirOp, Tok, Token, Word, error, incomplete, tokenize};
+use crate::shell::is_name;
 
 pub type List = Vec<Pipeline>;
 
@@ -16,6 +17,7 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Simple {
+    pub assigns: Vec<(String, Word)>,
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
 }
@@ -88,7 +90,10 @@ impl Parser {
         loop {
             match self.peek() {
                 Some(Tok::Word(w)) => {
-                    cmd.words.push(w.clone());
+                    match as_assignment(w).filter(|_| cmd.words.is_empty()) {
+                        Some(a) => cmd.assigns.push(a),
+                        None => cmd.words.push(w.clone()),
+                    }
                     self.i += 1;
                 }
                 Some(Tok::Redir(..)) => cmd.redirects.push(self.redirect()?),
@@ -128,11 +133,24 @@ fn describe(t: &Tok) -> String {
     .into()
 }
 
-/// Texto da palavra sem as aspas.
+/// `NOME=valor`, com o `NOME=` fora de aspas.
+pub fn as_assignment(w: &Word) -> Option<(String, Word)> {
+    let Some(Part::Lit(first)) = w.first() else { return None };
+    let (name, rest) = first.split_once('=').filter(|(n, _)| is_name(n))?;
+    let mut value = w.clone();
+    value[0] = Part::Lit(rest.into());
+    if rest.is_empty() {
+        value.remove(0);
+    }
+    Some((name.into(), value))
+}
+
+/// Texto aproximado da palavra, para mensagens.
 pub fn plain(w: &Word) -> String {
     w.iter()
         .map(|p| match p {
-            Part::Lit(s) | Part::Quoted(s) => s.as_str(),
+            Part::Lit(s) | Part::Quoted(s) => s.clone(),
+            Part::Var { name, .. } => format!("${name}"),
         })
         .collect()
 }
@@ -150,6 +168,15 @@ mod tests {
         let l = simple("a b\n\n c 'd e'\n");
         let words: Vec<_> = l[1].words.iter().map(plain).collect();
         assert_eq!((l.len(), words), (2, vec!["c".to_string(), "d e".into()]));
+    }
+
+    #[test]
+    fn atribuicoes_so_antes_do_comando() {
+        let c = &simple("A=1 B='x y'$C cmd D=2 1x=3")[0];
+        let names: Vec<_> = c.assigns.iter().map(|(n, v)| (n.as_str(), plain(v))).collect();
+        assert_eq!(names, [("A", "1".into()), ("B", "x y$C".into())]);
+        assert_eq!(c.words.len(), 3);
+        assert_eq!(simple("'A'=1 A\\=1")[0].assigns.len(), 0);
     }
 
     #[test]

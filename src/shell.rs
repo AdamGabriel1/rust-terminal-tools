@@ -5,6 +5,8 @@ use std::ffi::{CString, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
+use nix::unistd::Pid;
+
 pub struct Var {
     /// `None`: marcada com `export NOME`, mas ainda sem valor.
     pub value: Option<String>,
@@ -26,6 +28,11 @@ pub struct Shell {
     pub cwd: PathBuf,
     /// Valor de `$?`.
     pub status: i32,
+    /// `$0`, `$1`, ... Nunca vazio.
+    pub params: Vec<String>,
+    /// `$$` e `$!`
+    pub pid: Pid,
+    pub last_bg: Option<Pid>,
 }
 
 impl Shell {
@@ -46,7 +53,7 @@ impl Shell {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute() && p.canonicalize().is_ok_and(|c| c == real))
             .unwrap_or(real);
-        let mut sh = Shell { vars, raw_env, cwd, status: 0 };
+        let mut sh = Shell { vars, raw_env, cwd, status: 0, params: vec!["rsh".into()], pid: Pid::this(), last_bg: None };
         sh.set("PWD", sh.cwd.to_string_lossy().into_owned());
         sh.vars.entry("PWD".into()).and_modify(|v| v.exported = true);
         sh

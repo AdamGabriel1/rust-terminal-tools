@@ -9,9 +9,11 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{AccessFlags, Pid, access, execve, pipe2};
 
-use crate::parser::{Command, List, Pipeline, Redirect, plain};
+use crate::builtins::Builtin;
+use crate::lexer::Word;
+use crate::parser::{Command, List, Pipeline, Redirect, Simple, as_assignment, plain};
 use crate::redirect::Saved;
-use crate::shell::{Flow, Shell, Unwind};
+use crate::shell::{Flow, Shell, Unwind, Var};
 use crate::{builtins, err, redirect, sys};
 
 impl Shell {
@@ -42,7 +44,7 @@ impl Shell {
                     }
                 }
             };
-            match self.spawn(cmd, input.as_ref(), output.as_ref()) {
+            match self.spawn(input.as_ref(), output.as_ref(), |sh| sh.run_command(cmd, true)) {
                 Some(pid) => pids.push(pid),
                 None => {
                     failed = true;
@@ -58,8 +60,13 @@ impl Shell {
         Ok(if failed { 1 } else { last })
     }
 
-    /// Cria um processo para `cmd`, com stdin/stdout ligados aos pipes indicados.
-    fn spawn(&mut self, cmd: &Command, input: Option<&OwnedFd>, output: Option<&OwnedFd>) -> Option<Pid> {
+    /// Cria um processo que executa `body`, com stdin/stdout ligados aos pipes indicados.
+    fn spawn(
+        &mut self,
+        input: Option<&OwnedFd>,
+        output: Option<&OwnedFd>,
+        body: impl FnOnce(&mut Shell) -> Flow,
+    ) -> Option<Pid> {
         let child = sys::fork_child(|| {
             // O runtime do Rust ignora SIGPIPE, e SIG_IGN sobreviveria ao execve.
             sys::default_signals(&[Signal::SIGPIPE]);
@@ -69,7 +76,7 @@ impl Shell {
                     return 1;
                 }
             }
-            match self.run_command(cmd, true) {
+            match body(self) {
                 Ok(code) | Err(Unwind::Exit(code)) => code,
             }
         });
@@ -79,28 +86,69 @@ impl Shell {
     /// `in_child`: já estamos num processo só deste comando, que pode ser substituído.
     fn run_command(&mut self, cmd: &Command, in_child: bool) -> Flow {
         let Command::Simple(simple) = cmd;
-        let args: Vec<String> = simple.words.iter().map(plain).collect();
-        let builtin = args.first().map(|a| builtins::find(a));
-        if let Some(None) = builtin {
-            if !in_child {
-                return Ok(self.spawn(cmd, None, None).map_or(1, wait_for));
-            }
-            if let Err(e) = self.redirect(&simple.redirects, None) {
-                err!("{e}");
-                return Ok(1);
-            }
-            return Ok(exec_program(self, &args));
+        let args = self.expand_args(&simple.words);
+        if let Some(name) = args.first() {
+            return match builtins::find(name) {
+                Some(f) => self.run_builtin(f, &args[1..], simple),
+                None if in_child => Ok(self.run_external(&args, simple)),
+                None => Ok(self
+                    .spawn(None, None, |sh| Ok(sh.run_external(&args, simple)))
+                    .map_or(1, wait_for)),
+            };
         }
-        // Builtin ou só redirecionamentos (`> arq`): roda no shell e depois desfaz.
+        // Só atribuições e redirecionamentos: `X=1`, `> arq`.
+        for (name, value) in &simple.assigns {
+            let v = self.expand_single(value, true);
+            self.set(name, v);
+        }
+        let mut saved = Saved::default();
+        Ok(self.redirect(&simple.redirects, Some(&mut saved)).map_or_else(report, |()| 0))
+    }
+
+    /// `export A=$B` não separa o valor em campos (regra de "declaration utility" do POSIX).
+    fn expand_args(&self, words: &[Word]) -> Vec<String> {
+        if words.first().is_none_or(|w| plain(w) != "export") {
+            return self.expand_words(words);
+        }
+        let expand = |w| match as_assignment(w) {
+            Some((name, value)) => vec![format!("{name}={}", self.expand_single(&value, true))],
+            None => self.expand_word(w),
+        };
+        words.iter().flat_map(expand).collect()
+    }
+
+    /// Roda no próprio shell; redirecionamentos e atribuições são desfeitos no fim.
+    fn run_builtin(&mut self, f: Builtin, args: &[String], simple: &Simple) -> Flow {
         let mut saved = Saved::default();
         if let Err(e) = self.redirect(&simple.redirects, Some(&mut saved)) {
-            err!("{e}");
-            return Ok(1);
+            return Ok(report(e));
         }
-        match builtin.flatten() {
-            Some(f) => f(self, &args[1..]),
-            None => Ok(0),
+        let mut old = Vec::new();
+        for (name, value) in &simple.assigns {
+            let v = self.expand_single(value, true);
+            old.push((name, self.vars.remove(name)));
+            self.set(name, v);
         }
+        let flow = f(self, args);
+        for (name, var) in old.into_iter().rev() {
+            match var {
+                Some(v) => self.vars.insert(name.clone(), v),
+                None => self.vars.remove(name),
+            };
+        }
+        flow
+    }
+
+    /// Só em processo filho: termina em execve ou devolve o código de erro.
+    fn run_external(&mut self, args: &[String], simple: &Simple) -> i32 {
+        if let Err(e) = self.redirect(&simple.redirects, None) {
+            return report(e);
+        }
+        for (name, value) in &simple.assigns {
+            let v = self.expand_single(value, true);
+            self.vars.insert(name.clone(), Var { value: Some(v), exported: true });
+        }
+        exec_program(self, args)
     }
 
     /// Aplica em ordem: `>f 2>&1` e `2>&1 >f` são diferentes. No shell é preciso
@@ -110,10 +158,15 @@ impl Shell {
             if let Some(s) = &mut saved {
                 s.save(r.fd)?;
             }
-            redirect::apply(r.fd, r.op, &plain(&r.target))?;
+            redirect::apply(r.fd, r.op, &self.expand_single(&r.target, false))?;
         }
         Ok(())
     }
+}
+
+fn report(e: String) -> i32 {
+    err!("{e}");
+    1
 }
 
 fn wait_for(pid: Pid) -> i32 {
