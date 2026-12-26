@@ -1,33 +1,36 @@
 # rust-terminal-tools
 
-Coleção de ferramentas de terminal escritas em Rust. Cada pasta é um projeto independente, com seu próprio `Cargo.toml`, e o histórico de cada um foi preservado neste repositório.
+Ferramentas de terminal e de desenvolvimento em Rust. Cada pasta é um projeto independente, com o histórico de commits preservado.
 
 ## Projetos
 
-| Pasta | O que faz |
-|---|---|
-| [`facet`](./facet) | Editor TUI modular, com dashboards especializados por tipo de arquivo |
-| [`gitx`](./gitx) | Atalhos de Git para o terminal, com ações que apagam ou reescrevem histórico seguras por padrão |
-| [`minisql`](./minisql) | Motor SQL minimalista (`SELECT`) sobre arquivos CSV, sem dependências externas |
-| [`niri-status`](./niri-status) | Linha de status para o [niri](https://github.com/niri-wm/niri): workspace, janela ativa e bateria |
-| [`ocupa`](./ocupa) | Mostra o que mais ocupa espaço em uma pasta, em texto ou JSON |
-| [`pomo`](./pomo) | Temporizador Pomodoro com notificações do sistema e registro de focos |
-| [`snip`](./snip) | Guarda comandos frequentes, com busca, placeholders e confirmação antes de executar |
-| [`tarefas-tui`](./tarefas-tui) | Gerenciador de tarefas com interface de teclado, feito com [ratatui](https://ratatui.rs) |
+| Pasta | O que faz | Como rodar (dentro da pasta) |
+|---|---|---|
+| [`facet`](./facet) | Editor TUI modular, com painéis por tipo de arquivo | `cargo run -- arquivo.txt` |
+| [`Forge`](./Forge) | Linter, formatter e adoção incremental para Python, sobre tree-sitter | `cargo install --path crates/forge-cli`<br>`forge check src/` |
+| [`gitx`](./gitx) | Atalhos de Git com ações destrutivas seguras por padrão | `cargo install --path .`<br>`gitx status` |
+| [`mdforge`](./mdforge) | Notas Markdown no terminal, com backlinks ao vivo. A busca usa o `gosearch`, de [go-devtools](https://github.com/AdamGabriel1/go-devtools/tree/main/gosearch-fts) | `cargo run --release -- ~/notas` |
+| [`minisql`](./minisql) | `SELECT` sobre arquivos CSV, sem dependências externas | `cargo run -- dados` |
+| [`niri-status`](./niri-status) | Linha de status para o niri e módulo do Waybar | `cargo run -- --uma-vez` |
+| [`ocupa`](./ocupa) | Mostra o que mais ocupa espaço em uma pasta | `cargo run -- ~ -n 20` |
+| [`polyenv`](./polyenv) | Linguagens, versões e dependências por projeto, usando mise, uv e pnpm | `cargo install --path . --locked`<br>`polyenv doctor` |
+| [`pomo`](./pomo) | Temporizador Pomodoro com notificações e registro de focos | `cargo run` |
+| [`rsh`](./rsh) | Shell para Linux com lexer, parser e execução próprios | `cargo run --release` |
+| [`snip`](./snip) | Guarda comandos frequentes, com busca e confirmação antes de executar | `cargo install --path .`<br>`snip list` |
+| [`tarefas-tui`](./tarefas-tui) | Lista de tarefas com interface de teclado | `cargo run -- tarefas.txt` |
 
-## Como usar
+O README de cada pasta traz os detalhes de instalação, uso e testes.
 
-Entre na pasta do projeto e siga o README dele, que descreve a instalação e o uso.
-
-## Testes
+## Baixar só um projeto
 
 ```bash
-cd <projeto>
-cargo test
+git clone --filter=blob:none --sparse https://github.com/AdamGabriel1/rust-terminal-tools
+cd rust-terminal-tools
+git sparse-checkout set facet
 ```
 
-Alguns testes de integração do `gitx` criam repositórios temporários e exigem identidade configurada no Git (`git config --global user.name` e `user.email`).
+Troque `facet` pela pasta que você quer.
 
 ## Licença
 
-Nem todos os projetos declaram licença. Veja o arquivo `LICENSE` de cada pasta, quando existir.
+MIT. Veja [LICENSE](LICENSE).

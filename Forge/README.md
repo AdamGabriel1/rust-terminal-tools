@@ -1,6 +1,6 @@
 # Forge
 
-[![CI](https://github.com/AdamGabriel1/Forge/actions/workflows/ci.yml/badge.svg)](https://github.com/AdamGabriel1/Forge/actions/workflows/ci.yml)
+[![CI](https://github.com/AdamGabriel1/rust-terminal-tools/actions/workflows/Forge.yml/badge.svg)](https://github.com/AdamGabriel1/rust-terminal-tools/actions/workflows/Forge.yml)
 
 Linter, formatter e ferramenta de adoção incremental para Python, escrito em
 Rust sobre [tree-sitter](https://tree-sitter.github.io/tree-sitter/).
@@ -23,8 +23,8 @@ O Forge combina três coisas que normalmente vivem em ferramentas separadas:
 ## Instalação
 
 ```bash
-git clone https://github.com/AdamGabriel1/Forge.git
-cd Forge
+git clone https://github.com/AdamGabriel1/rust-terminal-tools.git
+cd rust-terminal-tools/Forge
 cargo install --path crates/forge-cli
 ```
 
