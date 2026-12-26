@@ -1,10 +1,17 @@
-name: ci
+name: mdforge
 on:
   push:
     branches: [main]
+    paths: ['mdforge/**', '.github/workflows/mdforge.yml']
   pull_request:
+    paths: ['mdforge/**', '.github/workflows/mdforge.yml']
+
 permissions:
   contents: read
+defaults:
+  run:
+    working-directory: mdforge
+
 jobs:
   ci:
     runs-on: ubuntu-latest
@@ -12,5 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mdforge
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
