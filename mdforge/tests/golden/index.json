@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "notes": [
+    {
+      "path": "agua.md",
+      "title": "agua",
+      "tags": [
+        "rede/água",
+        "índice"
+      ],
+      "headings": [],
+      "links": [],
+      "backlinks": 3
+    },
+    {
+      "path": "inicio.md",
+      "title": "Início",
+      "tags": [
+        "índice"
+      ],
+      "headings": [
+        {
+          "level": 1,
+          "text": "Início",
+          "line": 1
+        }
+      ],
+      "links": [
+        {
+          "target": "agua",
+          "section": null,
+          "alias": "a rede de água",
+          "line": 3,
+          "column": 5,
+          "resolved": "agua.md",
+          "ambiguous": false
+        },
+        {
+          "target": "projetos/plano",
+          "section": "Metas",
+          "alias": null,
+          "line": 3,
+          "column": 31,
+          "resolved": "projetos/plano.md",
+          "ambiguous": false
+        },
+        {
+          "target": "inexistente",
+          "section": null,
+          "alias": null,
+          "line": 9,
+          "column": 3,
+          "resolved": null,
+          "ambiguous": false
+        }
+      ],
+      "backlinks": 0
+    },
+    {
+      "path": "projetos/plano.md",
+      "title": "Plano \"2027\"",
+      "tags": [],
+      "headings": [
+        {
+          "level": 1,
+          "text": "Plano \"2027\"",
+          "line": 1
+        },
+        {
+          "level": 2,
+          "text": "Metas",
+          "line": 3
+        }
+      ],
+      "links": [
+        {
+          "target": "Agua",
+          "section": null,
+          "alias": null,
+          "line": 4,
+          "column": 12,
+          "resolved": "agua.md",
+          "ambiguous": false
+        },
+        {
+          "target": "agua",
+          "section": null,
+          "alias": null,
+          "line": 4,
+          "column": 26,
+          "resolved": "agua.md",
+          "ambiguous": false
+        }
+      ],
+      "backlinks": 1
+    }
+  ],
+  "orphans": [
+    "inicio.md"
+  ],
+  "unresolved": [
+    {
+      "source": "inicio.md",
+      "target": "inexistente",
+      "line": 9,
+      "column": 3
+    }
+  ],
+  "skipped": [
+    {
+      "path": "binario.md",
+      "reason": "binary"
+    }
+  ]
+}

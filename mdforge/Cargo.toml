@@ -1,0 +1,43 @@
+[workspace]
+members = ["crates/textbuf", "crates/mdgraph", "crates/vault", "crates/tui"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[workspace.dependencies]
+textbuf = { path = "crates/textbuf" }
+mdgraph = { path = "crates/mdgraph" }
+vault = { path = "crates/vault" }
+tui = { path = "crates/tui" }
+crossterm = "0.29"
+unicode-normalization = "0.1"
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[package]
+name = "mdforge"
+description = "Editor e organizador de notas Markdown no terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mdgraph.workspace = true
+tui.workspace = true
+vault.workspace = true
+
+[lints]
+workspace = true
+
+[profile.release]
+lto = "thin"
+
+# Os testes de propriedade copiam textos grandes a cada passo; sem otimização levam minutos.
+[profile.dev.package.textbuf]
+opt-level = 2
